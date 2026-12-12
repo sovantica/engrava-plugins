@@ -1,0 +1,65 @@
+# Branch Name Guard — validates PR source branch names per BRANCHING.md.
+# Rules: <type>/<kebab-description>, <= 50 chars, lowercase ASCII only.
+#
+# This repository has a single permanent branch (`main`) and publishes no
+# versioned package of its own. `release/vX.Y.Z` is still admitted, because
+# BRANCHING.md offers it as an optional TEMPORARY staging branch for multi-PR
+# work — a guard that rejected what the branching document offers would be a
+# trap for the first contributor who followed it. It stages work here; it
+# triggers nothing.
+#
+# A second, unit-qualified shape is admitted alongside it: this repository's
+# releasable units are plural (one bundle per unit directory), each on its own
+# version line, so two bundles staging a release at the same time need two
+# different staging-branch names rather than one shared `release/vX.Y.Z`.
+
+name: Branch Name Guard
+
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize]
+
+jobs:
+  check:
+    name: Validate branch name
+    # Skip automated dependency PRs: Dependabot uses its own fixed branch
+    # namespace (dependabot/<ecosystem>/<path>-<version>) that cannot be
+    # renamed. This guard enforces the naming convention for human-authored
+    # branches; bot branches are out of its scope.
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate shape
+        env:
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          # Three arms: ordinary work branches; the optional temporary staging
+          # branch BRANCHING.md admits, which carries a version and therefore the
+          # dots a kebab slug forbids; and the same staging branch qualified with
+          # the unit it stages, for when more than one unit has a release in
+          # flight at once.
+          KEBAB='^(feature|fix|chore|docs|style|refactor|perf|test|build|ci|revert|content)/[a-z0-9-]+$'
+          SEMVER='^(release|hotfix)/v[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.-]+)?(\+[a-z0-9.-]+)?$'
+          UNIT_SEMVER='^(release|hotfix)/[a-z0-9]+(-[a-z0-9]+)*-v[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.-]+)?(\+[a-z0-9.-]+)?$'
+          if [[ ! "$BRANCH" =~ $KEBAB && ! "$BRANCH" =~ $SEMVER && ! "$BRANCH" =~ $UNIT_SEMVER ]]; then
+            echo "Invalid branch name: '$BRANCH'"
+            echo ""
+            echo "Required format:"
+            echo "  - work branches: <type>/<kebab-description>"
+            echo "    (types: feature, fix, chore, docs, style, refactor, perf,"
+            echo "     test, build, ci, revert, content; lowercase, kebab-case)"
+            echo "  - optional staging branch: release/v<X.Y.Z>"
+            echo "  - optional unit-qualified staging branch: release/<unit>-v<X.Y.Z>"
+            echo ""
+            echo "See BRANCHING.md"
+            exit 1
+          fi
+
+          if [ ${#BRANCH} -gt 50 ]; then
+            echo "Branch name too long (${#BRANCH} chars, max 50): '$BRANCH'"
+            exit 1
+          fi
+
+          echo "Branch shape OK: '$BRANCH' (${#BRANCH} chars)"

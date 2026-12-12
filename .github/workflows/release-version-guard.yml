@@ -1,0 +1,74 @@
+# Guard 1 — a release's version must be strictly greater than the unit's
+# last release, by exactly the amount the commits since then demand.
+# Implementation: scripts/check_release_version.py (read its module
+# docstring first — it defines what "a release attempt" means here and why).
+#
+# Two separate jobs, because this guard's own logic and its live invocation
+# answer two different questions:
+#
+#   - `test-suite` runs on every pull request and proves the guard's LOGIC
+#     refuses what it must, against disposable fixture repositories the test
+#     script builds itself. This never touches this repository's own tags or
+#     history, so an ordinary PR that has not bumped anything never sees a
+#     release-shaped failure here — see check_release_version.py's docstring
+#     for why a live, checkout-based trigger cannot make that same
+#     distinction without an explicit, external "this is a release" signal.
+#
+#   - `live-check` is that explicit signal: `workflow_dispatch` only, run by
+#     whoever is about to cut a release, naming which unit. It is a
+#     COURTESY re-check, not this guard's real enforcement point: this
+#     workflow does not own the release operation (this repository's own
+#     convention is "no release automation" — see the top-level CLAUDE.md —
+#     and cutting a release tag is out of scope for every workstream,
+#     this one included), so a manual trigger nobody is required to run
+#     cannot gate anything by existing. No tag is created by this workflow
+#     or by the script it runs, here or anywhere else in CI.
+#
+#     What ACTUALLY enforces the guard is `.githooks/pre-push` (wired by
+#     `make install`, verified live by `scripts/check_hooks_active.sh`): it
+#     re-runs this same guard against the exact commit a release tag names,
+#     at the moment `git push` would publish that tag — the point a
+#     forgotten `verify` stops being a private oversight and starts being a
+#     shipped release. See that hook's own header for why a git hook, not
+#     CI, is where this belongs for a repository that does not release
+#     from CI.
+
+name: Release Version Guard
+
+on:
+  pull_request:
+    branches: [main, "release/**"]
+  workflow_dispatch:
+    inputs:
+      unit:
+        description: "Unit directory to verify a release for (e.g. plugins/engrava)"
+        required: true
+        type: string
+
+jobs:
+  test-suite:
+    name: Guard logic (fixture-based)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run the release-version guard's own test suite
+        run: python3 scripts/tests/test_release_version_guard.py
+
+  live-check:
+    name: Verify a release attempt
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: git fetch --tags --force
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verify the release
+        run: python3 scripts/check_release_version.py verify "${{ inputs.unit }}"

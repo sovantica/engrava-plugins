@@ -1,0 +1,94 @@
+# DETECTION, not PREVENTION. This job only ever runs from the `push: tags`
+# trigger below -- which fires AFTER a tag has already reached this
+# repository's remote. Nothing in this workflow can stop a bad release tag
+# from existing; it can only make one visible, failing loudly in CI on this
+# repository's own history.
+#
+# The actual prevention point is `.githooks/pre-push` (see that file's own
+# header). It is optional client-side code: `--no-verify` bypasses it, an
+# uninstalled hook bypasses it entirely (nothing forces `make install` to
+# have been run before someone pushes), and GitHub's branch protection does
+# not govern tags at all -- there is no server-side gate this workflow could
+# be replacing. This job exists only to catch what a missing or bypassed
+# hook let through, after the fact.
+#
+# It runs `scripts/audit_release_tag.py`, which resolves the pushed tag's
+# unit and calls `check_release_version.verify` -- the SAME guard the hook
+# itself calls, not a reimplementation of it.
+#
+# Same two-job split as the other version guards: `test-suite` proves the
+# resolution/audit LOGIC against disposable fixtures on every pull request,
+# so a regression in `audit_release_tag.py` is caught before it ever reaches
+# this workflow's real trigger; `audit` is that real trigger, live against
+# this repository's own tag namespace.
+#
+# ## The host validator here is a DISCLOSED gap, not a silent one
+#
+# Once `verify` accepts a pushed tag, `audit_release_tag.py` also runs
+# `claude plugin validate --strict` against the marketplace root and the
+# audited unit (see `plugin_release_lib.host_validator_findings`) -- the
+# SAME step `.githooks/pre-push` runs, and MANDATORY there (a release
+# cannot be cut on a machine that cannot run it). This runner does not
+# install the Claude Code CLI -- neither job below does, matching `ci.yml`'s
+# own header on the same point -- so that step is skipped here, and
+# `audit_release_tag.py` says so loudly in its own output rather than
+# passing silently. This is acceptable ONLY because detection is not this
+# workflow's job's whole story: `.githooks/pre-push` is the actual
+# enforcement point for the host validator, same as it is for everything
+# else this audit re-checks after the fact.
+#
+# ## What this workflow does NOT see, and why the claim above stops there
+#
+# GitHub only runs a workflow that exists at the ref an event targets. A
+# `push: tags` event is no exception: if the tag being pushed points at a
+# commit from BEFORE this workflow file was added to the branch it lives
+# on, the tag push never launches this job at all -- there is no history of
+# "workflows that used to exist" for GitHub to consult. A tag pushed today
+# against last year's commit is audited; a tag pushed today that some
+# earlier, unaudited process already created and is only NOW reaching this
+# remote (e.g. a mirrored or delayed push) is not, silently. This workflow
+# does not claim otherwise, and nothing in this repository currently sweeps
+# for that class of tag after the fact -- catching it requires manually
+# running `python3 scripts/audit_release_tag.py <tag-name>` against the tag
+# in question.
+
+name: Release Tag Audit (detection, not prevention)
+
+on:
+  push:
+    tags:
+      - "**"
+  pull_request:
+    branches: [main, "release/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  test-suite:
+    name: Audit logic (fixture-based)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run the release-tag-audit's own test suite
+        run: python3 scripts/tests/test_audit_release_tag.py
+
+  audit:
+    name: Audit a pushed tag after the fact
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: git fetch --tags --force
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verify the pushed tag with the same guard pre-push uses
+        working-directory: scripts
+        run: python3 audit_release_tag.py "${{ github.ref_name }}"
