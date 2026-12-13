@@ -1,1057 +1,951 @@
 #!/usr/bin/env python3
-"""Prove `.githooks/pre-push` actually enforces the release-version guard.
+"""Prove `.githooks/pre-push` against a real disposable working repository, a
+real bare remote and real `git push` attempts: it refuses every push of a
+release tag, and refuses a push whose commits carry a private name, in the
+message, the author, the committer or the added content, each on its own.
 
-This is the answer to "the guard is not coupled to the release": CI's
-`workflow_dispatch` live-check is a courtesy nobody is required to run, so
-this repository's own `pre-push` hook is what refuses the git operation that
-actually publishes a release tag. This test does not read the hook's source
-and assert it "looks right" -- it wires up a disposable working repository
-with the REAL hook (copied verbatim from this repository's `.githooks/`,
-alongside the real guard scripts it invokes) and a disposable bare "origin",
-then attempts real `git push` commands against it, exactly as a contributor
-would from a shell with `core.hooksPath` set by `make install`.
+The list the scan reads is synthetic: a file in a temporary directory holding
+one obviously made-up name. No real private name appears here.
 
-Run via `make gate` or directly:
+Run via `make pre-push-hook` or directly:
 `python3 scripts/tests/test_pre_push_release_guard.py`.
 """
 
 from __future__ import annotations
 
-import json
+import isolate  # noqa: F401  (first: the caller's git configuration must not leak into a test)
+
+import hashlib
 import os
+import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-PRE_PUSH_HOOK = REPO_ROOT / ".githooks" / "pre-push"
-LIB_SCRIPT = REPO_ROOT / "scripts" / "plugin_release_lib.py"
-GUARD_SCRIPT = REPO_ROOT / "scripts" / "check_release_version.py"
-
+SENTINEL = "zzsentinel-person"
 FAILURES = 0
 
-# The six-invalid-shape case below needs the real `claude` CLI to prove the
-# host validator refuses each shape for real. This suite is wired only from
-# `make gate`'s `pre-push-hook` target (no GitHub Actions workflow runs it
-# today -- `ci.yml`'s own header notes this repository does not install the
-# CLI in CI at all), so on a machine without it that one case is SKIPPED,
-# loudly, rather than failed. The "claude absent" case below needs no such
-# skip: it simulates absence itself (by stripping the CLI's own directory
-# from PATH for one `git push` subprocess), so it runs the same everywhere.
-HAVE_CLAUDE = shutil.which("claude") is not None
 
-UNIT = "plugins/engrava"
-NAME = "engrava"
-
-
-def sh(cwd: Path, *args: str) -> subprocess.CompletedProcess:
-    result = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"`{' '.join(args)}` failed in {cwd}:\n{result.stderr}")
+def git(cwd: Path, *args: str, env: dict | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, env={**os.environ, **(env or {})}
+    )
+    if check and result.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed:\n{result.stderr}")
     return result
 
 
-def write_json(path: Path, data: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+def make_clone(root: Path, list_text: str | None = f"{SENTINEL}\n", maintainer: str | None = "") -> tuple[Path, Path, Path | None]:
+    """A clone with the real hook and scanner and a bare remote. It records
+    itself as a maintainer's when it has a list and as a contributor's when it
+    has none, unless `maintainer` says otherwise; None leaves it unrecorded."""
+    remote = root / "remote.git"
+    work = root / "work"
+    git(root, "init", "-q", "--bare", "-b", "main", str(remote))
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    for key, value in (("user.email", "dev@example.invalid"), ("user.name", "Dev"), ("commit.gpgsign", "false"), ("tag.gpgsign", "false")):
+        git(work, "config", key, value)
+    for rel in (".githooks/pre-push",):
+        (work / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO_ROOT / rel, work / rel)
+    shutil.copytree(REPO_ROOT / "scripts", work / "scripts", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    # The branch checks a push runs (the no-release check, the release-version
+    # guard) have suites of their own and need a whole plugin repository; here
+    # stand-ins pass and say they ran, so this suite tests the scan.
+    for script in ("check_no_release_pull_request.py", "check_release_version.py"):
+        (work / "scripts" / script).write_text(
+            "#!/usr/bin/env python3\nimport sys\nprint('stand-in " + script + " ran: ' + ' '.join(sys.argv[1:]), file=sys.stderr)\n"
+        )
+    (work / ".claude-plugin").mkdir()
+    (work / "README.md").write_text("a readme\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "chore(repo): start")
+    git(work, "remote", "add", "origin", str(remote))
+    # seed the remote with the hook switched off: this is a disposable repository
+    git(work, "-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "main")
+    install = subprocess.run(["bash", "scripts/install_hooks.sh", "--no-commitlint"], cwd=work, capture_output=True, text=True)
+    if install.returncode != 0:
+        raise RuntimeError(f"install_hooks.sh failed:\n{install.stdout}{install.stderr}")
+    list_file = None
+    if list_text is not None:
+        list_file = root / "names.txt"
+        list_file.write_text(list_text, encoding="utf-8")
+        git(work, "config", "privatenames.file", str(list_file))
+    if maintainer == "":
+        maintainer = "true" if list_text is not None else "false"
+    if maintainer is not None:
+        git(work, "config", "privatenames.maintainer", maintainer)
+    return work, remote, list_file
 
 
-def read_json(path: Path) -> dict:
-    return json.loads(path.read_text())
+def installed(work: Path) -> Path:
+    """The installed copy of the hooks `make install` makes, which
+    core.hooksPath names: a versioned directory in the git directory, never the
+    working tree."""
+    return Path(git(work, "config", "--get", "core.hooksPath").stdout.strip())
 
 
-def expect(label: str, ok: bool, detail: str = "") -> None:
+def push(work: Path, *refspecs: str) -> tuple[int, str]:
+    result = git(work, "push", "origin", *refspecs, check=False)
+    return result.returncode, result.stdout + result.stderr
+
+
+def expect(label: str, code: int, out: str, want_code: int, want: str | None = None, absent: str | None = None) -> None:
+    global FAILURES
+    ok = code == want_code and (want is None or want in out) and (absent is None or absent not in out)
+    print(("✓ " if ok else "✗ ") + label)
+    if not ok:
+        FAILURES += 1
+        print(f"    expected exit {want_code}" + (f" and {want!r}" if want else "") + f"; got {code}:")
+        for line in out.splitlines():
+            print(f"      {line}")
+
+
+def new_commit(work: Path, message: str = "docs(readme): edit", content: str = "x\n", name: str | None = None,
+               author: str | None = None, committer: str | None = None, path: str = "notes.txt") -> None:
+    (work / path).parent.mkdir(parents=True, exist_ok=True)
+    (work / path).write_text(content)
+    git(work, "add", "-A")
+    env = {}
+    if author:
+        env.update(GIT_AUTHOR_NAME=author)
+    if committer:
+        env.update(GIT_COMMITTER_NAME=committer)
+    git(work, "commit", "-q", "-m", message, env=env)
+
+
+def case_release_tags() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        git(work, "tag", "-a", "engrava--v0.1.0", "-m", "x")
+        code, out = push(work, "engrava--v0.1.0")
+        expect("V8 red: creating a release tag by push is refused", code, out, 1, "is a release tag")
+        git(work, "tag", "engrava--v9.9.9")
+        code, out = push(work, "--tags")
+        expect("V8 red: --tags carrying a release tag is refused", code, out, 1, "is a release tag")
+        git(work, "-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "engrava--v0.1.0")
+        code, out = push(work, ":refs/tags/engrava--v0.1.0")
+        expect("V8 red: deleting a release tag by push is refused", code, out, 1, "is a release tag")
+        git(work, "tag", "-d", "engrava--v0.1.0", "engrava--v9.9.9")
+        git(work, "tag", "notes-2026")
+        code, out = push(work, "notes-2026")
+        expect("V8 green: an ordinary tag is pushed", code, out, 0)
+        git(work, "tag", "notes--v1x.2y.3z")
+        code, out = push(work, "notes--v1x.2y.3z")
+        expect("V8 green: a tag that only looks like a release tag is pushed", code, out, 0)
+
+
+def case_scan() -> None:
+    cases = [
+        ("message", dict(message=f"docs(readme): thanks to {SENTINEL}")),
+        ("author name", dict(author=f"{SENTINEL} Smith")),
+        ("committer name", dict(committer=f"{SENTINEL} Jones")),
+        ("added content", dict(content=f"line one\nwritten for {SENTINEL}\n")),
+        ("added path", dict(path=f"{SENTINEL}/notes.txt")),
+    ]
+    for label, kwargs in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            work, remote, _ = make_clone(Path(tmp))
+            new_commit(work, **kwargs)
+            code, out = push(work, "main")
+            expect(f"V8 red: the sentinel in a commit's {label} refuses the push", code, out, 1, "REFUSED", absent=SENTINEL)
+            remote_head = git(remote, "rev-parse", "main").stdout.strip()
+            local_base = git(work, "rev-parse", "HEAD~1").stdout.strip()
+            expect(f"V8 red: nothing reached the remote ({label})", int(remote_head != local_base), "", 0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        new_commit(work)
+        code, out = push(work, "main")
+        expect("V8 green: a clean push passes", code, out, 0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        new_commit(work, message=f"docs(readme): {SENTINEL}")
+        git(work, "-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "main")
+        new_commit(work, content="clean\n", path="more.txt")
+        code, out = push(work, "main")
+        expect("V8 green: only the commits being pushed are scanned, not history already on the remote", code, out, 0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        new_commit(work, message=f"docs(readme): {SENTINEL}")
+        code, out = push(work, "main:refs/heads/docs/new-branch")
+        expect("V8 red: a new branch is scanned against what the remote already has", code, out, 1, "REFUSED")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp), list_text=None)
+        new_commit(work, message=f"docs(readme): {SENTINEL}")
+        code, out = push(work, "main")
+        expect("an unset list skips the scan and says so (a contributor's clone)", code, out, 0, "privatenames.file is not set")
+
+    for label, text in (("an empty list", "# nothing\n"), ("an invalid pattern", "ok\n(unclosed\n")):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, remote, _ = make_clone(Path(tmp), list_text=text)
+            new_commit(work)
+            code, out = push(work, "main")
+            expect(f"V8 red: {label} refuses the push rather than passing it", code, out, 1, "REFUSED")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, list_file = make_clone(Path(tmp))
+        assert list_file is not None
+        list_file.unlink()
+        new_commit(work)
+        code, out = push(work, "main")
+        expect("V8 red: a list that cannot be read refuses the push", code, out, 1, "could not be read")
+
+
+def verdict(label: str, ok: bool, out: str) -> None:
     global FAILURES
     print(("✓ " if ok else "✗ ") + label)
     if not ok:
-        if detail:
-            for line in detail.splitlines():
-                print(f"    {line}")
         FAILURES += 1
+        for line in out.splitlines():
+            print(f"      {line}")
 
 
-def make_bare_origin(root: Path) -> Path:
-    origin = root / "origin.git"
-    origin.mkdir()
-    sh(origin, "git", "init", "-q", "--bare")
-    return origin
+def digest(line: bytes | str) -> str:
+    return hashlib.sha256(line if isinstance(line, bytes) else line.encode("utf-8")).hexdigest()
 
 
-def make_work_repo(root: Path, origin: Path) -> Path:
-    """A working checkout with the REAL pre-push hook wired via
-    core.hooksPath -- exactly what `make install` does in the real
-    repository, pointed at a copy of this repository's own hook and the two
-    scripts it needs to run."""
-    work = root / "work"
-    work.mkdir()
-    sh(work, "git", "init", "-q")
-    sh(work, "git", "config", "user.email", "guard-test@example.invalid")
-    sh(work, "git", "config", "user.name", "Guard Test")
-    sh(work, "git", "config", "commit.gpgsign", "false")
-    sh(work, "git", "config", "tag.gpgsign", "false")
-    sh(work, "git", "remote", "add", "origin", str(origin))
+def exempt(work: Path, *entries: tuple[str, str | bytes], where: str) -> None:
+    """Make `entries` exempt, in one of the places an exemption can live.
 
-    hooks_dir = work / ".githooks"
-    hooks_dir.mkdir()
-    hook_copy = hooks_dir / "pre-push"
-    shutil.copy(PRE_PUSH_HOOK, hook_copy)
-    hook_copy.chmod(hook_copy.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
-    sh(work, "git", "config", "core.hooksPath", str(hooks_dir.resolve()))
-
-    # The hook resolves the guard from "$PRIMARY_ROOT/scripts/" -- give it a
-    # real copy of the two files it needs, exactly as they exist in this
-    # repository (not a stand-in).
-    scripts_dir = work / "scripts"
-    scripts_dir.mkdir()
-    shutil.copy(LIB_SCRIPT, scripts_dir / "plugin_release_lib.py")
-    shutil.copy(GUARD_SCRIPT, scripts_dir / "check_release_version.py")
-
-    return work
-
-
-def scaffold(repo: Path, version: str) -> str:
-    write_json(
-        repo / ".claude-plugin" / "marketplace.json",
-        {
-            "name": "sovantica",
-            "description": "d",
-            "owner": {"name": "Sovantica", "url": "https://github.com/sovantica"},
-            "plugins": [{"name": NAME, "source": f"./{UNIT}", "description": "d"}],
-        },
-    )
-    # `description`/`author` are what the host's own `claude plugin validate
-    # --strict` requires beyond this repository's own guards (see
-    # `plugin_release_lib.host_validator_findings`'s docstring) -- this hook
-    # now runs that validator, mandatorily, on every release attempt that
-    # otherwise passes, so every case in this suite that expects a push to
-    # succeed needs a fixture the host itself accepts too.
-    write_json(
-        repo / UNIT / ".claude-plugin" / "plugin.json",
-        {"name": NAME, "version": version, "description": "d", "author": {"name": "Sovantica"}},
-    )
-    # A well-formed `.mcp.json` declaring the one required `engrava-mcp`
-    # dependency specifier -- the release-version guard's canonical-shape
-    # precondition now refuses a MISSING manifest outright (the root-cause
-    # fix for the structure failing open; see plugin_release_lib's
-    # `parse_manifest_shape`), so every case in this suite that expects a
-    # push to succeed needs one, same as the other guards' fixtures.
-    write_json(
-        repo / UNIT / ".mcp.json",
-        {
-            "mcpServers": {
-                "engrava": {
-                    "command": "uvx",
-                    "args": ["--from", "engrava-mcp>=0.6,<0.7", "engrava-mcp"],
-                    "env": {"ENGRAVA_DB_PATH": "${HOME}/.engrava-memory.db"},
-                }
-            }
-        },
-    )
-    sh(repo, "git", "add", "-A")
-    sh(repo, "git", "commit", "-q", "-m", "chore: scaffold")
-    return sh(repo, "git", "rev-parse", "HEAD").stdout.strip()
-
-
-def commit(repo: Path, header: str) -> str:
-    sh(repo, "git", "add", "-A")
-    sh(repo, "git", "commit", "-q", "-m", header)
-    return sh(repo, "git", "rev-parse", "HEAD").stdout.strip()
-
-
-def set_version(repo: Path, version: str) -> None:
-    path = repo / UNIT / ".claude-plugin" / "plugin.json"
-    data = read_json(path)
-    data["version"] = version
-    write_json(path, data)
-
-
-def push(repo: Path, *refs: str, env: dict[str, str] | None = None) -> tuple[int, str]:
-    """`env`, if given, OVERRIDES (not replaces) the current process's own
-    environment for this one subprocess -- used by
-    `case_claude_cli_absent_refuses_the_push` to simulate the 'claude' CLI
-    being missing without disturbing anything else the hook or the guard
-    scripts need (git, python3, bash, tar all stay resolvable)."""
-    run_env = None
-    if env is not None:
-        run_env = dict(os.environ)
-        run_env.update(env)
-    result = subprocess.run(
-        ["git", "push", "origin", *refs], cwd=repo, capture_output=True, text=True, env=run_env
-    )
-    return result.returncode, (result.stdout + result.stderr)
-
-
-def path_without_claude() -> str:
-    """The current PATH with every directory that itself resolves `claude`
-    removed -- everything else (git, python3, bash, tar) stays resolvable.
-    Used to simulate "a machine that cannot run the host validator" for
-    real, rather than mocking `command -v claude` inside the hook.
-
-    Checks each PATH entry INDIVIDUALLY via `shutil.which(..., path=d)`
-    rather than comparing resolved directories: `claude`'s own PATH entry
-    (e.g. `~/.local/bin`) is commonly a symlink into an unrelated versioned
-    install directory, so resolving symlinks before comparing would compare
-    the wrong two paths and remove nothing.
-    """
-    dirs = os.environ.get("PATH", "").split(os.pathsep)
-    return os.pathsep.join(d for d in dirs if shutil.which("claude", path=d) is None)
-
-
-def remote_tags(origin: Path) -> set[str]:
-    result = sh(origin, "git", "tag", "--list")
-    return {line for line in result.stdout.splitlines() if line.strip()}
-
-
-def case_first_release_pushes_cleanly() -> None:
-    """The FIRST release's own tags, cut at the exact commit being pushed,
-    must not be compared against themselves (see resolve_baseline's
-    self-tag exclusion) -- a naive re-check here would refuse every release,
-    including the very first one, since by push time both of its own tags
-    already exist locally."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        base = scaffold(work, "0.1.0")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        code, out = push(work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0")
-        expect("pre-push: the first release's own paired tags push cleanly", code == 0, out)
-        expect(
-            "pre-push: both tags actually reached the remote",
-            remote_tags(origin) == {f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0"},
-        )
-
-
-def case_invalid_next_release_is_refused_and_not_pushed() -> None:
-    """The guard's own real logic runs here, not a stand-in: a `fix`-only
-    range only warrants a PATCH, so declaring MINOR (0.2.0) must refuse --
-    and, unlike a CI check, the push itself must not go through: the remote
-    must end up with NEITHER of the invalid release's tags."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        base = scaffold(work, "0.1.0")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        push(work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0")
-
-        set_version(work, "0.2.0")
-        bad = commit(work, "fix(memory): handle an empty search result")
-        sh(work, "git", "tag", f"{UNIT}/v0.2.0", bad)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.2.0", "-m", f"{NAME}--v0.2.0", bad)
-
-        code, out = push(work, f"{NAME}--v0.2.0", f"{UNIT}/v0.2.0")
-        expect("pre-push: an oversized bump (fix-only -> MINOR) is refused at push time", code != 0, out)
-        expect("pre-push: refusal names the release-version guard", "release-version guard" in out, out)
-        expect(
-            "pre-push: neither invalid tag reached the remote",
-            remote_tags(origin) == {f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0"},
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-        # The corrected release (PATCH, matching the fix-only range) pushes.
-        sh(work, "git", "tag", "-d", f"{UNIT}/v0.2.0")
-        sh(work, "git", "tag", "-d", f"{NAME}--v0.2.0")
-        set_version(work, "0.1.1")
-        fixed = commit(work, "chore(plugin): correct the declared version")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.1", fixed)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.1", "-m", f"{NAME}--v0.1.1", fixed)
-        code, out = push(work, f"{NAME}--v0.1.1", f"{UNIT}/v0.1.1")
-        expect("pre-push: the corrected PATCH release pushes cleanly", code == 0, out)
-        expect(
-            "pre-push: the corrected release's tags reached the remote",
-            {f"{NAME}--v0.1.1", f"{UNIT}/v0.1.1"} <= remote_tags(origin),
-        )
-
-
-def case_name_only_tag_for_nested_unit_is_refused() -> None:
-    """The hook resolves a name-shaped tag's unit via `git ls-tree` over the
-    WHOLE tree, filtering in Python -- not a glob pathspec passed to
-    `ls-tree` itself, which has no wildcard pathspec magic at all (a
-    pattern like '*/.claude-plugin/plugin.json' matches nothing, even
-    against this fixture's own nested `plugins/engrava/...` layout, because
-    ls-tree's path filtering is prefix matching, not fnmatch). Pushing ONLY
-    a name-shaped tag for that nested unit -- no path-shaped counterpart in
-    this same push -- must be refused as an unpaired release, not silently
-    treated as unresolved and skipped."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        base = scaffold(work, "0.1.0")
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        code, out = push(work, f"{NAME}--v0.1.0")
-        expect(
-            "pre-push: a name-only tag for a nested unit is resolved (not skipped) and refused",
-            code != 0,
-            out,
-        )
-        expect(
-            "pre-push: refusal names the missing path-shaped counterpart",
-            "missing its counterpart tag" in out,
-            out,
-        )
-        expect(
-            "pre-push: the unpaired name-shaped tag does not reach the remote",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def case_tag_version_mismatches_manifest_is_refused() -> None:
-    """The release-version guard only ever reads plugin.json's declared
-    version -- it has no way to notice that the TAG ITSELF names a
-    different one. Pushing a fully-PAIRED pair of tags both named v9.9.9,
-    while plugin.json still declares the valid first-release version
-    0.1.0, must be refused for the tag/manifest version mismatch, even
-    though the guard's own ordering/magnitude check -- reading only
-    plugin.json -- would accept 0.1.0 as a valid first release on its
-    own."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        base = scaffold(work, "0.1.0")
-        sh(work, "git", "tag", f"{UNIT}/v9.9.9", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v9.9.9", "-m", f"{NAME}--v9.9.9", base)
-        code, out = push(work, f"{NAME}--v9.9.9", f"{UNIT}/v9.9.9")
-        expect("pre-push: a tag whose own version does not match plugin.json's is refused", code != 0, out)
-        expect("pre-push: refusal names the version mismatch", "declares version 9.9.9" in out, out)
-        expect(
-            "pre-push: neither mismatched tag reaches the remote",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def case_divergent_counterpart_in_same_push_is_refused() -> None:
-    """Both halves of a pair being part of the SAME push is necessary but
-    not sufficient -- they must also name the SAME commit. Pushing a
-    path-shaped tag for one commit and a name-shaped tag of the SAME
-    version for a DIFFERENT commit, together in one push, must be refused:
-    a release is one commit's state, and two tags claiming the same
-    version for two different commits is exactly the malformed, divergent
-    pair `resolve_baseline` already refuses when it merely EXISTS in this
-    repository's history -- this proves the pre-push hook refuses it within
-    a single push event too, not only across separate ones."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        first = scaffold(work, "0.1.0")
-        (work / "README.md").write_text("an unrelated follow-up, version unchanged\n")
-        second = commit(work, "docs: unrelated follow-up")
-
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", first)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", second)
-
-        code, out = push(work, f"{UNIT}/v0.1.0", f"{NAME}--v0.1.0")
-        expect(
-            "pre-push: a same-push pair naming the same version but different commits is refused",
-            code != 0,
-            out,
-        )
-        expect("pre-push: refusal names the divergent commits", "different commits" in out, out)
-        expect(
-            "pre-push: neither half of the divergent pair reaches the remote",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def case_malformed_dependency_specifier_is_refused_at_push_time() -> None:
-    """PROOF 4 of 5 (see the root-cause fix): a malformed `engrava-mcp`
-    dependency specifier in `.mcp.json` must be refused at push time, even
-    though the version bump and tag pairing are both otherwise perfectly
-    valid. Before `check_release_version.verify` gained its own
-    canonical-shape precondition, this hook never read `.mcp.json` in any
-    form -- only `check_bump_state.py` (guard 2, never invoked by this
-    hook) did, and only as a branch reached solely when a value changed.
-    This is what proves the fix is reachable from the actual git operation
-    that publishes a release, not only from a guard nothing on the release
-    path calls."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        write_json(
-            work / ".claude-plugin" / "marketplace.json",
-            {"name": "sovantica", "plugins": [{"name": NAME, "source": f"./{UNIT}", "description": "d"}]},
-        )
-        write_json(work / UNIT / ".claude-plugin" / "plugin.json", {"name": NAME, "version": "0.1.0"})
-        write_json(
-            work / UNIT / ".mcp.json",
-            {
-                "mcpServers": {
-                    "engrava": {
-                        "command": "uvx",
-                        "args": ["--from", "engrava-mcp>=0.6,~=0.7", "engrava-mcp"],
-                    }
-                }
-            },
-        )
-        sh(work, "git", "add", "-A")
-        base = commit(work, "chore: scaffold with a malformed dependency specifier")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        code, out = push(work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0")
-        expect(
-            "PROOF 4/5: a malformed engrava-mcp dependency specifier is refused at push time",
-            code != 0,
-            out,
-        )
-        expect(
-            "pre-push: refusal names the release-version guard's canonical-shape check",
-            "release-version guard" in out and "malformed dependency specifier" in out,
-            out,
-        )
-        expect(
-            "pre-push: neither tag reaches the remote",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def case_counterpart_not_in_this_push_is_refused() -> None:
-    """Both of a release's tags existing somewhere in the local repository
-    is not the same as both being part of THIS push. Pushing only the
-    path-shaped tag, while its name-shaped counterpart sits locally
-    unpushed at the same commit, must be refused: the counterpart check is
-    against what this invocation is actually publishing, not against what
-    merely exists in local tag history."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        base = scaffold(work, "0.1.0")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        # Push ONLY the path-shaped tag -- the name-shaped one stays local.
-        code, out = push(work, f"{UNIT}/v0.1.0")
-        expect(
-            "pre-push: pushing only the path-shaped half of a locally-valid pair is refused",
-            code != 0,
-            out,
-        )
-        expect("pre-push: refusal names the missing counterpart", "missing its counterpart tag" in out, out)
-        expect(
-            "pre-push: the lone path-shaped tag does not reach the remote",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def write_raw(path: Path, raw_text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(raw_text)
-
-
-def case_plugin_json_duplicate_refused_by_hooks_own_resolution() -> None:
-    """The hook's OWN inline Python (`read_manifest_for_unit`) reads
-    plugin.json via `plugin_release_lib.read_json_at` now -- the same
-    strict decoder every other manifest read on this release path uses.
-    Before this round, that inline script used a bare `json.loads`, so a
-    duplicate `version` key (invalid one first) parsed clean under
-    last-name-wins and the hook's own point-2 check (tag version == manifest
-    version) compared against the WRONG, shadowed value. This must refuse
-    before `check_release_version.py verify` is even invoked -- the tag
-    version literally cannot equal 'no readable version at all'."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        write_json(
-            work / ".claude-plugin" / "marketplace.json",
-            {"name": "sovantica", "plugins": [{"name": NAME, "source": f"./{UNIT}", "description": "d"}]},
-        )
-        write_raw(
-            work / UNIT / ".claude-plugin" / "plugin.json",
-            '{"name": "engrava", "version": "9.9.9", "version": "0.1.0"}\n',
-        )
-        write_json(
-            work / UNIT / ".mcp.json",
-            {
-                "mcpServers": {
-                    "engrava": {
-                        "command": "uvx",
-                        "args": ["--from", "engrava-mcp>=0.6,<0.7", "engrava-mcp"],
-                    }
-                }
-            },
-        )
-        sh(work, "git", "add", "-A")
-        base = commit(work, "chore: scaffold with a duplicate version key, invalid one first")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        code, out = push(work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0")
-        expect(
-            "pre-push: a duplicate 'version' key in plugin.json (invalid one first) is refused "
-            "by the hook's own manifest resolution",
-            code != 0,
-            out,
-        )
-        expect(
-            "pre-push: refusal names the unreadable manifest, not a shadowed duplicate value",
-            "has no readable name to pair against" in out or "no unit could be resolved" in out,
-            out,
-        )
-        expect(
-            "pre-push: neither tag reaches the remote",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def case_marketplace_manifest_invalid_refused_at_push_time() -> None:
-    """The marketplace-manifest precondition
-    (`plugin_release_lib.marketplace_manifest_findings`), called
-    unconditionally from `check_release_version.verify`, must refuse a
-    syntactically invalid marketplace manifest at push time -- before this
-    round, neither this hook nor `verify` ever read the marketplace
-    manifest at all."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        write_raw(work / ".claude-plugin" / "marketplace.json", "{not valid json\n")
-        write_json(work / UNIT / ".claude-plugin" / "plugin.json", {"name": NAME, "version": "0.1.0"})
-        write_json(
-            work / UNIT / ".mcp.json",
-            {
-                "mcpServers": {
-                    "engrava": {
-                        "command": "uvx",
-                        "args": ["--from", "engrava-mcp>=0.6,<0.7", "engrava-mcp"],
-                    }
-                }
-            },
-        )
-        sh(work, "git", "add", "-A")
-        base = commit(work, "chore: scaffold with an invalid marketplace manifest")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        code, out = push(work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0")
-        expect(
-            "pre-push: an invalid marketplace manifest is refused at push time",
-            code != 0,
-            out,
-        )
-        expect(
-            "pre-push: refusal names the marketplace manifest",
-            "marketplace manifest" in out and "not valid JSON" in out,
-            out,
-        )
-        expect(
-            "pre-push: neither tag reaches the remote",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def case_name_collision_via_duplicate_name_key_does_not_misresolve() -> None:
-    """`resolve_unit_for_name_tag` -- the hook's OWN manifest resolution --
-    scans EVERY plugin.json in the tree for one declaring the pushed tag's
-    name, and trusts the FIRST match. If that scan used a bare `json.loads`
-    (this repository's state before this round), a DECOY unit whose own
-    plugin.json declares a duplicate `name` key -- its real name first, a
-    COLLIDING second copy of the name actually being released -- would
-    parse clean under last-name-wins and be trusted as a match for that
-    name, resolving the release to the WRONG unit's directory entirely.
-    `check_release_version.verify` would then run -- and could pass -- for
-    that wrong, decoy unit while the tag name suggests a different one was
-    released. Routing this scan through `read_json_at`'s strict decoder
-    closes it: the decoy's malformed manifest fails to parse at all, so
-    the scan skips it and finds the REAL unit's clean manifest instead,
-    regardless of tree ordering. The decoy directory (`plugins/aardvark`)
-    is named to sort BEFORE the real unit (`plugins/engrava`) in
-    `git ls-tree`'s traversal, so a working exploit truly depends on this
-    scan trusting the decoy first, not on incidental ordering luck."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-
-        # The REAL unit: a clean, valid first release. `owner` (marketplace)
-        # and `description`/`author` (both plugin.json files, including the
-        # decoy's below) are what the host's own `claude plugin validate
-        # --strict` requires beyond this repository's own guards -- this
-        # hook now runs that validator, mandatorily, on the marketplace
-        # ROOT, which reads every listed entry's own plugin.json too.
-        write_json(
-            work / ".claude-plugin" / "marketplace.json",
-            {
-                "name": "sovantica",
-                "description": "d",
-                "owner": {"name": "Sovantica", "url": "https://github.com/sovantica"},
-                "plugins": [
-                    {"name": NAME, "source": f"./{UNIT}", "description": "d"},
-                    {"name": "aardvark", "source": "./plugins/aardvark", "description": "decoy"},
-                ],
-            },
-        )
-        write_json(
-            work / UNIT / ".claude-plugin" / "plugin.json",
-            {"name": NAME, "version": "0.1.0", "description": "d", "author": {"name": "Sovantica"}},
-        )
-        write_json(
-            work / UNIT / ".mcp.json",
-            {
-                "mcpServers": {
-                    "engrava": {
-                        "command": "uvx",
-                        "args": ["--from", "engrava-mcp>=0.6,<0.7", "engrava-mcp"],
-                    }
-                }
-            },
-        )
-
-        # The DECOY unit: sorts before `plugins/engrava` in `git ls-tree`'s
-        # traversal, and its plugin.json declares a duplicate `name` key --
-        # its own real name ("aardvark") first, a COLLIDING second copy of
-        # "engrava" (the name actually being released) second. Under plain
-        # `json.loads`'s last-name-wins semantics, this manifest's `name`
-        # reads as "engrava" -- a false match for the tag being pushed.
-        write_raw(
-            work / "plugins" / "aardvark" / ".claude-plugin" / "plugin.json",
-            '{"name": "aardvark", "name": "engrava", "version": "0.1.0", "description": "decoy", '
-            '"author": {"name": "Sovantica"}}\n',
-        )
-        write_json(
-            work / "plugins" / "aardvark" / ".mcp.json",
-            {
-                "mcpServers": {
-                    "aardvark": {
-                        "command": "uvx",
-                        "args": ["--from", "engrava-mcp>=0.6,<0.7", "engrava-mcp"],
-                    }
-                }
-            },
-        )
-
-        sh(work, "git", "add", "-A")
-        base = commit(work, "chore: scaffold the real unit alongside a name-colliding decoy")
-
-        # Only the REAL unit's counterpart is pushed. If the scan ever
-        # trusted the decoy instead, the hook would compute the counterpart
-        # as `plugins/aardvark/v0.1.0` -- absent from this push -- and
-        # refuse for a missing counterpart instead of ever calling `verify`
-        # on the real unit at all.
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-
-        code, out = push(work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0")
-        expect(
-            "pre-push: a name-shaped tag resolves to the REAL unit, not a decoy whose "
-            "colliding name is hidden behind a duplicate key",
-            "verifying 'plugins/engrava'" in out,
-            out,
-        )
-        expect(
-            "pre-push: the decoy unit is never trusted as a match",
-            "aardvark" not in out,
-            out,
-        )
-        expect(
-            "pre-push: the real release proceeds and reaches the remote",
-            code == 0 and remote_tags(origin) == {f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0"},
-            f"exit={code} remote tags: {remote_tags(origin)}\n{out}",
-        )
-
-
-def case_mcp_hidden_duplicate_refused_at_push_time() -> None:
-    """A duplicate `mcpServers` key (the invalid value first) must be
-    refused at push time via `check_release_version.verify`'s
-    `mcp_dependency_shape_findings` precondition -- proving the fix is
-    reachable from the real git operation that publishes a release, not
-    only from a guard nothing on the release path calls."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        write_json(
-            work / ".claude-plugin" / "marketplace.json",
-            {"name": "sovantica", "plugins": [{"name": NAME, "source": f"./{UNIT}", "description": "d"}]},
-        )
-        write_json(work / UNIT / ".claude-plugin" / "plugin.json", {"name": NAME, "version": "0.1.0"})
-        write_raw(
-            work / UNIT / ".mcp.json",
-            '{"mcpServers": {"engrava": {}}, '
-            '"mcpServers": {"engrava": {"command": "uvx", '
-            '"args": ["--from", "engrava-mcp>=0.6,<0.7", "engrava-mcp"]}}}\n',
-        )
-        sh(work, "git", "add", "-A")
-        base = commit(work, "chore: scaffold with a duplicate mcpServers key, invalid one first")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        code, out = push(work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0")
-        expect(
-            "pre-push: a duplicate `mcpServers` key (invalid one first) is refused at push time",
-            code != 0,
-            out,
-        )
-        expect(
-            "pre-push: refusal names the duplicate key",
-            "duplicate object key 'mcpServers'" in out,
-            out,
-        )
-        expect(
-            "pre-push: neither tag reaches the remote",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def case_claude_cli_absent_refuses_the_push() -> None:
-    """Point 4 (see the hook's own header) is MANDATORY: a release cannot be
-    cut on a machine that cannot run the host validator against it. This
-    simulates 'claude' being absent for real -- stripping its own directory
-    from PATH for the `git push` subprocess alone, nothing else about the
-    environment -- against an otherwise perfectly valid first release: the
-    exact fixture that, WITH claude on PATH, is
-    `case_first_release_pushes_cleanly` above."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        base = scaffold(work, "0.1.0")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        code, out = push(
-            work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0", env={"PATH": path_without_claude()}
-        )
-        expect(
-            "pre-push: an otherwise-valid release is refused when 'claude' is not on PATH",
-            code != 0,
-            out,
-        )
-        expect(
-            "pre-push: refusal names the host validator as mandatory",
-            "cannot be cut without the host validator" in out,
-            out,
-        )
-        expect(
-            "pre-push: neither tag reaches the remote without the host validator available",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def case_loosely_versioned_tag_is_not_release_shaped() -> None:
-    """Parity fixture for the shared classifier (see
-    `plugin_release_lib.classify_release_tag`'s own docstring): before this
-    hook's classification was shared with `scripts/audit_release_tag.py`,
-    its OWN shell glob (`*--v[0-9]*.[0-9]*.[0-9]*`) was LOOSER than the
-    audit's anchored regex -- `[0-9]*` anchors only the FIRST character as a
-    digit, so `notes--v1x.2y.3z` matched the glob and was refused here as an
-    unresolvable release, even though the audit correctly treated it as
-    unrelated. Pushing this tag alone (no counterpart, nothing else in the
-    push) must now be a clean no-op: the hook must not even attempt to
-    resolve a unit for it."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        base = scaffold(work, "0.1.0")
-        sh(work, "git", "tag", "notes--v1x.2y.3z", base)
-        code, out = push(work, "notes--v1x.2y.3z")
-        expect(
-            "pre-push: a loosely-versioned, non-release-shaped tag pushes cleanly",
-            code == 0,
-            out,
-        )
-        expect(
-            "pre-push: the hook never attempts to resolve a unit for it",
-            "no unit could be resolved" not in out,
-            out,
-        )
-        expect(
-            "pre-push: the unrelated tag reaches the remote",
-            remote_tags(origin) == {"notes--v1x.2y.3z"},
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def case_trailing_suffix_after_version_is_not_release_shaped() -> None:
-    """The classifier is anchored at BOTH ends (`^...$`), not only the
-    start: a mutation dropping the trailing `$` survives every other
-    fixture in this suite unnoticed (a real regression run by hand),
-    because nothing here ever pushes a tag with extra text AFTER an
-    otherwise-valid `X.Y.Z`. `engrava--v0.1.0-rc1` must stay unrelated --
-    without the end anchor, `.match()` would still accept the `X.Y.Z`
-    prefix and silently drop `-rc1`, misclassifying an unrelated tag as
-    this repository's own release shape and refusing an unrelated push."""
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        base = scaffold(work, "0.1.0")
-        sh(work, "git", "tag", "engrava--v0.1.0-rc1", base)
-        code, out = push(work, "engrava--v0.1.0-rc1")
-        expect(
-            "pre-push: a tag with trailing text after a valid X.Y.Z pushes cleanly",
-            code == 0,
-            out,
-        )
-        expect(
-            "pre-push: the hook never attempts to resolve a unit for it",
-            "no unit could be resolved" not in out,
-            out,
-        )
-        expect(
-            "pre-push: the unrelated tag reaches the remote",
-            remote_tags(origin) == {"engrava--v0.1.0-rc1"},
-            f"remote tags: {remote_tags(origin)}",
-        )
-
-
-def case_host_validator_refuses_the_six_invalid_shapes() -> None:
-    """The host validator (`claude plugin validate --strict`, wired in via
-    `plugin_release_lib.host_validator_findings`) is what catches a shape
-    none of this repository's OWN guards do: each of the six fixtures below
-    is valid JSON, strictly decodes, and resolves this unit's marketplace
-    entry cleanly -- `check_release_version.verify` passes every one of
-    them on its own -- yet the host's own schema refuses all six. SKIPPED
-    (not failed) when the `claude` CLI is not on this machine (see the
-    module-level `HAVE_CLAUDE` comment)."""
-    if not HAVE_CLAUDE:
-        print(
-            "⚠ SKIPPED: the six host-validator shape fixtures need the 'claude' CLI, which is "
-            "not on PATH here."
-        )
+    `remote`: the tracked file, committed and pushed (hooks off: this is a
+    disposable repository) so the remote-tracking ref of main holds it.
+    `info`: the untracked file in the git directory, which no push carries.
+    `branch`: the tracked file, committed on the branch only, never pushed.
+    `worktree`: the tracked file edited in the working tree, not committed."""
+    text = "# synthetic\n" + "".join(f"{digest(line)}  {path}\n" for path, line in entries)
+    if where == "info":
+        info = work / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "private-name-exemptions").write_text(text)
         return
+    target = work / ".github" / "private-name-exemptions.txt"
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(text)
+    if where == "worktree":
+        return
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "chore(repo): list an exempted line")
+    if where == "remote":
+        git(work, "-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "main")
+        git(work, "fetch", "-q", "origin")
 
-    owner = {"name": "Sovantica", "url": "https://github.com/sovantica"}
-    entry = {"name": NAME, "source": f"./{UNIT}", "description": "d"}
-    plugin_json = {"name": NAME, "version": "0.1.0", "description": "d", "author": {"name": "Sovantica"}}
 
-    def run_shape(label: str, marketplace: dict, plugin: dict) -> None:
+def case_exemptions() -> None:
+    shared = f"shared-template-line {SENTINEL}"
+    body = f"# header\n{shared}\nnode_modules/\n"
+
+    def attempt(label: str, where: str, entry: tuple[str, str | bytes], want_pass: bool, *, content: str | bytes = body,
+                path: str = ".gitignore", message: str = "docs(repo): a shared template file", author: str | None = None,
+                needle: str = "added content", refspecs: tuple[str, ...] = ("main",)) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            origin = make_bare_origin(root)
-            work = make_work_repo(root, origin)
-            write_json(work / ".claude-plugin" / "marketplace.json", marketplace)
-            write_json(work / UNIT / ".claude-plugin" / "plugin.json", plugin)
-            write_json(
-                work / UNIT / ".mcp.json",
-                {
-                    "mcpServers": {
-                        "engrava": {
-                            "command": "uvx",
-                            "args": ["--from", "engrava-mcp>=0.6,<0.7", "engrava-mcp"],
-                            "env": {"ENGRAVA_DB_PATH": "${HOME}/.engrava-memory.db"},
-                        }
-                    }
-                },
-            )
-            sh(work, "git", "add", "-A")
-            base = commit(work, f"chore: scaffold with {label}")
-            sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-            sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-            code, out = push(work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0")
-            expect(f"host validator: {label} is refused at push time", code != 0, out)
-            expect(
-                f"host validator: {label} -- refusal names claude plugin validate --strict",
-                "claude plugin validate --strict" in out,
-                out,
-            )
-            expect(
-                f"host validator: {label} -- neither tag reaches the remote",
-                remote_tags(origin) == set(),
-                f"remote tags: {remote_tags(origin)}",
-            )
+            work, remote, _ = make_clone(Path(tmp))
+            exempt(work, entry, where=where)
+            target = work / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content if isinstance(content, bytes) else content.encode())
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", message, env={"GIT_AUTHOR_NAME": author} if author else None)
+            code, out = push(work, *refspecs)
+            if want_pass:
+                verdict(label, code == 0, out)
+            else:
+                verdict(label, code == 1 and needle in out and SENTINEL not in out, out)
 
-    run_shape(
-        "a non-string plugin.json description",
-        {"name": "sovantica", "description": "d", "owner": owner, "plugins": [entry]},
-        {**plugin_json, "description": 12345},
-    )
-    run_shape(
-        "a non-object plugin.json author",
-        {"name": "sovantica", "description": "d", "owner": owner, "plugins": [entry]},
-        {**plugin_json, "author": "Sovantica"},
-    )
-    run_shape(
-        "a missing marketplace top-level name",
-        {"description": "d", "owner": owner, "plugins": [entry]},
-        plugin_json,
-    )
-    run_shape(
-        "a missing marketplace entry name",
-        {
-            "name": "sovantica",
-            "description": "d",
-            "owner": owner,
-            "plugins": [{"source": f"./{UNIT}", "description": "d"}],
-        },
-        plugin_json,
-    )
-    run_shape(
-        "a scalar unrelated marketplace entry",
-        {"name": "sovantica", "description": "d", "owner": owner, "plugins": [entry, "not-an-object"]},
-        plugin_json,
-    )
-    run_shape(
-        "a duplicate marketplace entry resolving to the same unit",
-        {
-            "name": "sovantica",
-            "description": "d",
-            "owner": owner,
-            "plugins": [entry, {"name": NAME, "source": f"./{UNIT}", "description": "d2"}],
-        },
-        plugin_json,
-    )
-
-
-def case_host_validator_strict_flag_matters() -> None:
-    """A mutation dropping `--strict` from the `claude plugin validate`
-    invocation survives all six shapes above unnoticed: every one of them
-    is a hard ERROR the host reports regardless of `--strict` (confirmed by
-    hand against the real CLI). `--strict`'s own documented effect is
-    escalating WARNINGS to failures -- a manifest missing only `description`
-    and `author` passes with warnings and exit 0 WITHOUT `--strict`, and is
-    refused only WITH it. SKIPPED when the CLI is not on this machine, same
-    as the six-shape case above."""
-    if not HAVE_CLAUDE:
-        print(
-            "⚠ SKIPPED: this case needs the real 'claude' CLI to prove --strict changes the "
-            "outcome, which is not on PATH here."
-        )
-        return
+    gi = (".gitignore", shared)
+    attempt("V8 green: a line exempted in the remote main's tracked file passes the content scan", "remote", gi, True)
+    attempt("V8 green: the same line exempted in the untracked info file passes", "info", gi, True)
+    attempt("V8 red: a branch that adds its own exemption and the matching content is refused on push", "branch", gi, False)
+    attempt("V8 red: a tracked exemption edited in the working tree only exempts nothing", "worktree", gi, False)
+    attempt("V8 red: the same line with one character changed is refused", "info", gi, False,
+            content=body.replace("template", "templates"))
+    attempt("V8 red: the same text in a commit message is refused, exemption or not", "info", gi, False,
+            message=f"chore(repo): add {shared}", needle="message")
+    attempt("V8 red: an entry naming another path does not exempt the line", "info", ("other.txt", shared), False)
+    attempt("V8 red: the same line in a different path than the entry's is refused", "info", gi, False, path="docs/.gitignore")
+    attempt("V8 red: an exemption never covers an author name", "info", gi, False, author=f"{SENTINEL} Smith", needle="author")
+    attempt("V8 red: a second, unlisted line in the same file is refused", "info", gi, False, content=body + f"another line {SENTINEL}\n")
+    attempt("V8 red: a CRLF variant of an exempted LF line is refused", "info", gi, False,
+            content=f"# header\r\n{shared}\r\nnode_modules/\r\n".encode())
+    attempt("V8 green: an entry made from the raw bytes, carriage return included, exempts its CRLF line", "info",
+            (".gitignore", shared.encode() + b"\r"), True, content=f"# header\r\n{shared}\r\nnode_modules/\r\n".encode())
+    attempt("V8 red: a branch's own exemption is refused for EVERY ref of a multi-ref push", "branch", gi, False,
+            refspecs=("main", "main:refs/heads/docs/second"))
+    attempt("V8 green: an exemption in the info file covers every ref of a multi-ref push", "info", gi, True,
+            refspecs=("main", "main:refs/heads/docs/second"))
 
     with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        write_json(
-            work / ".claude-plugin" / "marketplace.json",
-            {
-                "name": "sovantica",
-                "description": "d",
-                "owner": {"name": "Sovantica", "url": "https://github.com/sovantica"},
-                "plugins": [{"name": NAME, "source": f"./{UNIT}", "description": "d"}],
-            },
-        )
-        # Deliberately missing `description`/`author` -- warnings only, not
-        # errors, under the host's own schema. This is the one shape that
-        # actually needs `--strict` to be refused at all.
-        write_json(work / UNIT / ".claude-plugin" / "plugin.json", {"name": NAME, "version": "0.1.0"})
-        write_json(
-            work / UNIT / ".mcp.json",
-            {
-                "mcpServers": {
-                    "engrava": {
-                        "command": "uvx",
-                        "args": ["--from", "engrava-mcp>=0.6,<0.7", "engrava-mcp"],
-                        "env": {"ENGRAVA_DB_PATH": "${HOME}/.engrava-memory.db"},
-                    }
-                }
-            },
-        )
-        sh(work, "git", "add", "-A")
-        base = commit(work, "chore: scaffold with no description or author (warnings only)")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        code, out = push(work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0")
-        expect(
-            "pre-push: a warnings-only manifest (missing description/author) is refused, "
-            "proving --strict is actually in effect",
-            code != 0,
-            out,
-        )
-        expect(
-            "pre-push: neither tag reaches the remote",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
+        work, remote, _ = make_clone(Path(tmp))
+        info = work / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "private-name-exemptions").write_text("not a digest  .gitignore\n")
+        new_commit(work)
+        code, out = push(work, "main")
+        verdict("V8 red: a malformed exemption file refuses the push rather than exempting nothing silently", code == 1 and "malformed entry" in out, out)
+
+    verdict("the digest of a line is SHA-256 of its text without the trailing newline", digest("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "")
 
 
-def case_host_validator_checks_the_unit_directly_not_only_the_marketplace_root() -> None:
-    """A mutation that drops the per-UNIT `claude plugin validate --strict`
-    call (validating only the marketplace root) survives all six shapes and
-    the --strict case above unnoticed: confirmed by hand that the
-    marketplace root's own validation already recurses into a referenced
-    unit's `plugin.json` far enough to catch a non-string `description` or
-    non-object `author` there too. What the marketplace root does NOT
-    recurse into is a unit's OWN skills/commands/agents -- a skill file with
-    no YAML frontmatter (a real warning `claude plugin validate --strict`
-    reports, confirmed by hand) is invisible from the marketplace root and
-    caught only by validating the unit's own directory directly. The real
-    shipped bundle carries exactly this shape
-    (`plugins/engrava/skills/memory/SKILL.md`), so this is not a contrived
-    edge case. SKIPPED when the CLI is not on this machine."""
-    if not HAVE_CLAUDE:
-        print(
-            "⚠ SKIPPED: this case needs the real 'claude' CLI to prove the unit is validated "
-            "directly, which is not on PATH here."
-        )
-        return
+def case_coverage() -> None:
+    def pushed(work: Path, *refspecs: str) -> tuple[int, str]:
+        return push(work, *refspecs)
 
     with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        origin = make_bare_origin(root)
-        work = make_work_repo(root, origin)
-        scaffold(work, "0.1.0")
-        # A skill with no frontmatter -- a warning the marketplace root's
-        # own validation never surfaces (confirmed by hand), only a direct
-        # validation of the unit's own directory does.
-        skill_path = work / UNIT / "skills" / "memory" / "SKILL.md"
-        skill_path.parent.mkdir(parents=True, exist_ok=True)
-        skill_path.write_text("no frontmatter here, just prose\n")
-        sh(work, "git", "add", "-A")
-        base = commit(work, "chore: add a skill file with no YAML frontmatter")
-        sh(work, "git", "tag", f"{UNIT}/v0.1.0", base)
-        sh(work, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
-        code, out = push(work, f"{NAME}--v0.1.0", f"{UNIT}/v0.1.0")
-        expect(
-            "pre-push: a skill with no frontmatter is refused -- caught only by validating the "
-            "unit directly, not by the marketplace root alone",
-            code != 0,
-            out,
+        work, remote, _ = make_clone(Path(tmp))
+        (work / "blob.bin").write_bytes(b"\x00\x01\x02" + SENTINEL.encode() + b"\xff\xfe")
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add a data file")
+        code, out = pushed(work, "main")
+        verdict("V8 red: the sentinel inside a binary file refuses the push", code == 1 and "added content" in out and SENTINEL not in out, out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        (work / f"{SENTINEL}.txt").write_bytes(b"")
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add an empty file")
+        code, out = pushed(work, "main")
+        verdict("V8 red: the sentinel in the name of an EMPTY new file refuses the push", code == 1 and "added path" in out, out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        (work / f"caf\u00e9-{SENTINEL}.txt").write_bytes(b"")
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add an empty file with a non-ASCII name")
+        code, out = pushed(work, "main")
+        verdict("V8 red: a non-ASCII path (listed NUL-separated, not quoted) is scanned", code == 1 and "added path" in out, out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        (work / "notes.txt").write_text(f"old line {SENTINEL}\n")
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add notes")
+        git(work, "-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "main")
+        (work / "notes.txt").write_text(f"old line {SENTINEL}\nanother line\n")
+        git(work, "commit", "-q", "-a", "-m", "docs(repo): add a line")
+        code, out = pushed(work, "main")
+        verdict("V8 red: a changed file is scanned in full, not only its added lines", code == 1 and "added content" in out, out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        code, out = pushed(work, f"main:refs/heads/docs/{SENTINEL}")
+        verdict("V8 red: the destination ref name is scanned", code == 1 and "destination ref name" in out and SENTINEL not in out, out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        git(work, "tag", "-a", "notes-2026", "-m", f"a note for {SENTINEL}")
+        code, out = pushed(work, "notes-2026")
+        verdict("V8 red: an annotated tag's message is scanned", code == 1 and "tag object" in out, out)
+        git(work, "tag", "-d", "notes-2026")
+        git(work, "tag", "-a", "notes-2027", "-m", "a clean note", env={"GIT_COMMITTER_NAME": f"{SENTINEL} Jones"})
+        code, out = pushed(work, "notes-2027")
+        verdict("V8 red: an annotated tag's tagger is scanned", code == 1 and "tag object" in out, out)
+        git(work, "tag", "-d", "notes-2027")
+        git(work, "tag", "-a", "notes-2028", "-m", "a clean note")
+        code, out = pushed(work, "notes-2028")
+        verdict("V8 green: a clean annotated tag is pushed", code == 0, out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=work, input=f"x {SENTINEL}", capture_output=True, text=True, check=True).stdout.strip()
+        git(work, "tag", "blob-tag", blob)
+        code, out = pushed(work, "blob-tag")
+        verdict("V8 red: a ref that points at a blob is refused", code == 1 and "points at a blob" in out, out)
+        tree = git(work, "rev-parse", "HEAD^{tree}").stdout.strip()
+        git(work, "tag", "tree-tag", tree)
+        code, out = pushed(work, "tree-tag")
+        verdict("V8 red: a ref that points at a tree is refused", code == 1 and "points at a tree" in out, out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        new_commit(work, message=f"docs(repo): {SENTINEL}")
+        git(work, "-c", "core.hooksPath=/dev/null", "push", "-q", "origin", "main")
+        git(work, "fetch", "-q", "origin")
+        code, out = pushed(work, "main:refs/heads/docs/another-branch")
+        verdict("V8 red: a NEW ref is scanned over every commit reachable from it, even those a remote-tracking ref already has", code == 1 and "message" in out, out)
+
+
+def case_round4() -> None:
+    text = f"written for {SENTINEL} yesterday\n"
+    encodings = {
+        "UTF-16 LE with a byte order mark": ("\ufeff" + text).encode("utf-16-le"),
+        "UTF-16 BE with a byte order mark": b"\xfe\xff" + text.encode("utf-16-be"),
+        "UTF-16 LE without a mark": text.encode("utf-16-le"),
+        "UTF-16 BE without a mark": text.encode("utf-16-be"),
+        "UTF-32 LE with a byte order mark": b"\xff\xfe\x00\x00" + text.encode("utf-32-le"),
+        "UTF-32 BE without a mark": text.encode("utf-32-be"),
+    }
+    for label, blob in encodings.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            work, remote, _ = make_clone(Path(tmp))
+            (work / "notes.txt").write_bytes(blob)
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "docs(repo): add a notes file")
+            code, out = push(work, "main")
+            verdict(f"V8 red: the sentinel in a file encoded as {label} is refused", code == 1 and "added content" in out and SENTINEL not in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        (work / "notes.txt").write_bytes("a clean line\n".encode("utf-16-le"))
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add a clean UTF-16 file")
+        code, out = push(work, "main")
+        verdict("V8 red: a clean UTF-16 file is refused too: the scan reads UTF-8 only, and a NUL byte hides content", code == 1 and "cannot read it as text" in out, out)
+
+    # a replace ref must not hide a commit from the scan
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        new_commit(work, message=f"docs(repo): {SENTINEL}")
+        bad = git(work, "rev-parse", "HEAD").stdout.strip()
+        git(work, "checkout", "-q", "-b", "clean", "HEAD~1")
+        new_commit(work, message="docs(repo): a clean commit", content="clean\n", path="clean.txt")
+        good = git(work, "rev-parse", "HEAD").stdout.strip()
+        git(work, "checkout", "-q", "main")
+        git(work, "replace", bad, good)
+        code, out = push(work, "main")
+        verdict("V8 red: a replace ref that shows a clean commit in place of a bad one does not hide it", code == 1 and "message" in out, out)
+
+    # a maintainer's clone has no skip
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp), list_text=None)
+        git(work, "config", "privatenames.maintainer", "true")
+        new_commit(work)
+        code, out = push(work, "main")
+        verdict("V8 red: a clone marked privatenames.maintainer with no list refuses the push", code == 1 and "maintainer" in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp), list_text=None, maintainer="false")
+        new_commit(work)
+        code, out = push(work, "main")
+        verdict("V8 green: a contributor's clone (no list, recorded false) is not refused, and says the scan was skipped", code == 0 and "skipped" in out, out)
+    # a clone that has not recorded whether it is a maintainer's refuses every push
+    for list_text in (None, f"{SENTINEL}\n"):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, remote, _ = make_clone(Path(tmp), list_text=list_text, maintainer=None)
+            new_commit(work)
+            code, out = push(work, "main")
+            verdict(f"V8 red: privatenames.maintainer unset ({'with' if list_text else 'without'} a list) refuses the push and says how to record it",
+                    code == 1 and "has not recorded" in out and "privatenames.maintainer true" in out and "privatenames.maintainer false" in out, out)
+            verdict("V8 red: ... and nothing reached the remote", git(remote, "rev-parse", "main").stdout.strip() != git(work, "rev-parse", "HEAD").stdout.strip(), "")
+
+    # the marker is a git boolean: every spelling git reads as true marks a maintainer
+    for spelling in ("TRUE", "yes", "On", "1"):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, remote, _ = make_clone(Path(tmp), list_text=None)
+            git(work, "config", "privatenames.maintainer", spelling)
+            new_commit(work)
+            code, out = push(work, "main")
+            verdict(f"V8 red: privatenames.maintainer = {spelling!r} with no list refuses the push", code == 1 and "maintainer" in out and "skipped" not in out, out)
+    for spelling in ("false", "no", "off", "0"):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, remote, _ = make_clone(Path(tmp), list_text=None)
+            git(work, "config", "privatenames.maintainer", spelling)
+            new_commit(work)
+            code, out = push(work, "main")
+            verdict(f"V8 green: privatenames.maintainer = {spelling!r} is a contributor's clone; the scan is skipped and says so", code == 0 and "skipped" in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        git(work, "config", "privatenames.maintainer", "maybe")
+        new_commit(work)
+        code, out = push(work, "main")
+        verdict("V8 red: privatenames.maintainer set to a value git refuses as a boolean refuses the push and says so", code == 1 and "does not accept as a boolean" in out, out)
+
+    # nothing fails open: a helper that cannot run refuses the push
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        (installed(work) / "scripts" / "plugin_release_lib.py").write_text("raise SystemExit('broken helper')\n")
+        git(work, "tag", "notes-2030")
+        code, out = push(work, "notes-2030")
+        verdict("V8 red: a tag classifier that cannot run refuses an ordinary tag rather than letting it through", code == 1 and "cannot be judged" in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        (installed(work) / "scripts" / "scan_private_names.py").write_text("raise SystemExit('broken scanner')\n")
+        new_commit(work)
+        code, out = push(work, "main")
+        verdict("V8 red: a scanner that cannot run refuses the push", code != 0, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        (installed(work) / "scripts" / "check_release_version.py").unlink()
+        new_commit(work)
+        code, out = push(work, "main")
+        verdict("V8 red: an installed copy that lacks a script the hook runs refuses the push and says to run make install",
+                code == 1 and "make install" in out and "check_release_version.py is missing" in out, out)
+
+
+def case_raw_object() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        git(work, "checkout", "-q", "-b", "side")
+        new_commit(work, content="side\n", path="side.txt", message="docs(repo): a side file")
+        git(work, "checkout", "-q", "main")
+        side = git(work, "rev-parse", "side").stdout.strip()
+        head = git(work, "rev-parse", "HEAD").stdout.strip()
+        tree = git(work, "rev-parse", "HEAD^{tree}").stdout.strip()
+        stamp = "1796995583 +0100"
+        raw_commit = (
+            f"tree {tree}\nparent {head}\nparent {side}\nauthor Dev <dev@example.invalid> {stamp}\n"
+            f"committer Dev <dev@example.invalid> {stamp}\n"
+            f"mergetag object {side}\n type commit\n tag pre-merge\n tagger Dev <dev@example.invalid> {stamp}\n \n"
+            f" a note for {SENTINEL}\n\nMerge tag pre-merge\n"
         )
-        expect(
-            "pre-push: refusal names the unit, not only the marketplace root",
-            f"the {UNIT!r} unit" in out,
-            out,
-        )
-        expect(
-            "pre-push: neither tag reaches the remote",
-            remote_tags(origin) == set(),
-            f"remote tags: {remote_tags(origin)}",
-        )
+        merge = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=work, input=raw_commit, capture_output=True, text=True, check=True).stdout.strip()
+        git(work, "update-ref", "refs/heads/main", merge)
+        raw = git(work, "cat-file", "commit", "HEAD").stdout
+        verdict("setup: the merge commit carries a mergetag header with the annotation", "mergetag" in raw and SENTINEL in raw, raw)
+        verdict("setup: the commit message itself is clean", SENTINEL not in git(work, "log", "-1", "--format=%B").stdout, "")
+        code, out = push(work, "main")
+        verdict("V8 red: a mergetag header carrying the sentinel is refused (the whole raw commit object is scanned)", code == 1 and "raw commit object" in out and SENTINEL not in out, out)
+
+
+def case_unreadable_files() -> None:
+    """An added file the content scan cannot read as text is refused, whatever it
+    holds, and no exemption covers it. Each kind holds NO private name, so the
+    refusal is the file's kind alone."""
+    kinds = {
+        "a file with a NUL byte": b"a clean line\x00another clean line\n",
+        "a file that does not decode as UTF-8": "caf\u00e9 au lait\n".encode("latin-1"),
+        "a ZIP archive (an office document is one)": b"PK\x03\x04" + b"stored clean text, uncompressed\n",
+        "an empty ZIP archive": b"PK\x05\x06" + b"clean",
+        "a gzip stream": b"\x1f\x8b" + b"clean",
+        "a bzip2 stream": b"BZh9" + b"clean",
+        "an xz stream": b"\xfd7zXZ\x00" + b"clean",
+        "a zstd stream": b"\x28\xb5\x2f\xfd" + b"clean",
+        "a 7z archive": b"7z\xbc\xaf\x27\x1c" + b"clean",
+        "a PDF document": b"%PDF-1.7\nclean text\n",
+    }
+    for label, blob in kinds.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            work, remote, _ = make_clone(Path(tmp))
+            (work / "docs").mkdir()
+            (work / "docs" / "attachment.dat").write_bytes(blob)
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "docs(repo): add an attachment")
+            code, out = push(work, "main")
+            verdict(f"V8 red: {label}, holding no private name, is refused as unreadable and the message says no binary files are taken",
+                    code == 1 and "cannot read it as text" in out and "takes no binary files" in out, out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        head = git(work, "rev-parse", "HEAD").stdout.strip()
+        git(work, "update-index", "--add", "--cacheinfo", f"160000,{head},vendor/module")
+        git(work, "commit", "-q", "-m", "chore(repo): add a submodule entry")
+        code, out = push(work, "main")
+        verdict("V8 red: a gitlink (a submodule entry) is refused as unreadable", code == 1 and "gitlink" in out and "takes no binary files" in out, out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        blob = b"PK\x03\x04 one line\n"
+        exempt(work, ("docs/attachment.dat", blob.rstrip(b"\n")), where="info")
+        (work / "docs").mkdir()
+        (work / "docs" / "attachment.dat").write_bytes(blob)
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add an attachment")
+        code, out = push(work, "main")
+        verdict("V8 red: an exemption of every line of an unreadable file does not cover it", code == 1 and "cannot read it as text" in out, out)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        (work / "docs").mkdir()
+        (work / "docs" / "notes.md").write_bytes("\ufeffPlain UTF-8 text, with a byte order mark and an \u00e9.\n".encode("utf-8"))
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add notes")
+        code, out = push(work, "main")
+        verdict("V8 green: a plain UTF-8 text file is pushed", code == 0, out)
+
+
+def case_byte_order_mark() -> None:
+    """A byte order mark changes nothing: a list saved with one reads its first
+    pattern, a list that holds only one and comments holds no pattern and
+    refuses, and a file that starts with one is matched from its first
+    character, so a pattern anchored at the start still matches there."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp), list_text=f"\ufeff{SENTINEL}\n")
+        new_commit(work, content=f"a line with {SENTINEL} in it\n")
+        code, out = push(work, "main")
+        verdict("V8 red: a list saved with a byte order mark still matches with its first pattern", code == 1 and "added content" in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp), list_text="\ufeff# only a comment\n# and another\n")
+        new_commit(work)
+        code, out = push(work, "main")
+        verdict("V8 red: a list that is a byte order mark and comments holds no pattern, and the push is refused",
+                code == 1 and "holds no patterns" in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp), list_text=f"^{SENTINEL}\n")
+        (work / "notes.txt").write_bytes(f"\ufeff{SENTINEL} opens this file\n".encode("utf-8"))
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add notes")
+        code, out = push(work, "main")
+        verdict("V8 red: a file that starts with a byte order mark and the sentinel is refused by a pattern anchored at the start",
+                code == 1 and "added content" in out, out)
+
+
+def case_encoded_payloads() -> None:
+    """Text that carries an encoded payload counts as unreadable and is refused,
+    whatever it decodes to, and no exemption covers it: a saved email with an
+    attachment, a data URI, a long base64 run. Ordinary text passes."""
+    import base64
+    from email.message import EmailMessage
+
+    mail = EmailMessage()
+    mail["Subject"] = "a question about the plugin"
+    mail["From"] = "someone@example.invalid"
+    mail["To"] = "support@example.invalid"
+    mail.set_content("Hello, the attached notes describe the problem.\n")
+    mail.add_attachment(f"notes from {SENTINEL}\n".encode(), maintype="text", subtype="plain", filename="notes.txt", cte="base64")
+    printable = EmailMessage()
+    printable["Subject"] = "a second question"
+    printable.set_content(f"caf\u00e9 {SENTINEL} \u00e9t\u00e9\n", cte="quoted-printable")
+    from email import policy
+    folded = mail.as_bytes(policy=policy.default.clone(max_line_length=20))
+    # the header's name and its value on separate lines, as Python's serializer
+    # writes it when lines are short
+    header = ("Content-" + "Transfer-Encoding").encode()
+    verdict("(setup: the folded email carries the header's name with its value on a continuation line)",
+            header + b":\n " in folded and header + b": " not in folded, folded.decode()[:400])
+    scheme = "da" + "ta"
+    marker = ";" + "base64,"
+    encoded = base64.b64encode(SENTINEL.encode()).decode()
+    payloads = {
+        "a saved email with a base64 attachment carrying the sentinel": (mail.as_bytes(), "docs/support.eml"),
+        "the same email serialised by Python's email package with every header folded": (folded, "docs/support-folded.eml"),
+        "a saved email with a quoted-printable part": (printable.as_bytes(), "docs/support2.eml"),
+        "a data URI": (f"![logo]({scheme}:text/plain{marker}{encoded})\n".encode(), "docs/page.md"),
+        "a data URI with a percent-escaped filename parameter": (f"![notes]({scheme}:text/plain;name=my%20notes.txt{marker}{encoded})\n".encode(), "docs/page2.md"),
+        "a run of 120 or more base64 characters": (b"key = " + base64.b64encode(b"clean bytes " * 10) + b"\n", "docs/key.txt"),
+        "a data URI folded after its scheme and before its base64 mark": (f"X-Logo: {scheme}:\n\timage/png;\n\tbase64,{encoded}\n".encode(), "docs/header.txt"),
+        "a percent-encoded data URI of a name with a space and a slash": (
+            f"<a href=\"{scheme}:text/plain,{urllib.parse.quote(SENTINEL.replace('-', ' ') + '/x', safe='')}\">notes</a>\n".encode(), "docs/link.html"),
+        "a data URI with no media type, only the comma": (f"[a]({scheme}:,{urllib.parse.quote(SENTINEL)})\n".encode(), "docs/plain.md"),
+        "a data URI in upper case with parameters and no media type": (f"{scheme.upper()}:;charset=utf-8,text\n".encode(), "docs/upper.md"),
+    }
+    for label, (blob, path) in payloads.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            work, remote, _ = make_clone(Path(tmp))
+            (work / path).parent.mkdir(parents=True, exist_ok=True)
+            (work / path).write_bytes(blob)
+            git(work, "add", "-A")
+            git(work, "commit", "-q", "-m", "docs(repo): add a file")
+            code, out = push(work, "main")
+            verdict(f"V8 red: {label} is refused as an encoded payload", code == 1 and "encoded payload" in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        blob = b"key = " + base64.b64encode(b"clean bytes " * 10) + b"\n"
+        exempt(work, ("docs/key.txt", blob.rstrip(b"\n")), where="info")
+        (work / "docs").mkdir()
+        (work / "docs" / "key.txt").write_bytes(blob)
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add a key")
+        code, out = push(work, "main")
+        verdict("V8 red: an exemption of the line does not cover an encoded payload", code == 1 and "encoded payload" in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        text = ("Ordinary text: a digest " + "0123456789abcdef" * 4 + ", a path plugins/engrava/skills/memory/SKILL.md,\n"
+                "a link https://example.invalid/a/b/c, the word metadata: and a YAML key data: value.\n"
+                "Prose that names the scheme, data: followed by a space, is not a URI.\n")
+        (work / "docs").mkdir()
+        (work / "docs" / "ordinary.md").write_text(text)
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add ordinary text")
+        code, out = push(work, "main")
+        verdict("V8 green: ordinary text, a hex digest, a path, a link and a key named data pass", code == 0, out)
+
+
+def case_list_encoding() -> None:
+    """The list is UTF-8: after a UTF-8 byte order mark is dropped it must
+    decode strictly and hold no NUL byte. A list in UTF-16 or UTF-32, with or
+    without a byte order mark, would compile to patterns that match nothing, so
+    it refuses and names the problem; a UTF-8 list matches."""
+    line = f"{SENTINEL}\n"
+    lists = {
+        "UTF-16LE without a byte order mark": (line.encode("utf-16-le"), "NUL byte"),
+        "UTF-16BE without a byte order mark": (line.encode("utf-16-be"), "NUL byte"),
+        "UTF-16 with a byte order mark": (line.encode("utf-16"), "starts with a UTF-16"),
+        "UTF-32 with a byte order mark": (line.encode("utf-32"), "starts with a UTF-32"),
+        "a NUL byte inside an otherwise UTF-8 list": (f"# names\n{SENTINEL}\0\n".encode(), "NUL byte"),
+        "bytes that are not valid UTF-8": (b"caf\xe9\n" + line.encode(), "not valid UTF-8"),
+    }
+    for label, (data, needle) in lists.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "names.txt"
+            path.write_bytes(data)
+            result = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "scan_private_names.py"), "text", "--list", str(path), "--label", "a line"],
+                                    input=f"a line naming {SENTINEL}\n", capture_output=True, text=True)
+            verdict(f"V8 red: a list saved as {label} refuses and names the problem", result.returncode == 2 and needle in result.stderr, result.stdout + result.stderr)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp), list_text=None, maintainer="true")
+        listed = Path(tmp) / "names16.txt"
+        listed.write_bytes(line.encode("utf-16-le"))
+        git(work, "config", "privatenames.file", str(listed))
+        new_commit(work, content=f"written for {SENTINEL}\n")
+        code, out = push(work, "main")
+        verdict("V8 red: a push with a UTF-16 list refuses instead of scanning with patterns that match nothing", code == 1 and "NUL byte" in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "names.txt"
+        path.write_bytes(b"\xef\xbb\xbf" + line.encode())
+        result = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "scan_private_names.py"), "text", "--list", str(path), "--label", "a line"],
+                                input=f"a line naming {SENTINEL}\n", capture_output=True, text=True)
+        verdict("V8 green: a UTF-8 list with a byte order mark is read and matches", result.returncode == 1 and "matches pattern line(s) 1" in result.stderr, result.stderr)
+
+
+def case_role_scope() -> None:
+    """The role counts only when this clone records it: its own configuration
+    file, or `-c`/GIT_CONFIG_* for one command. A value from the global file is
+    not this clone's record, so the push is refused and the message says to
+    record it in this clone."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp), list_text=None, maintainer=None)
+        global_file = Path(tmp) / "global-gitconfig"
+        global_file.write_text("[privatenames]\n\tmaintainer = false\n")
+        new_commit(work)
+        result = git(work, "push", "origin", "main", env={"GIT_CONFIG_GLOBAL": str(global_file)}, check=False)
+        verdict("V8 red: a global privatenames.maintainer=false with no value in the clone refuses the push and says to record it in this clone",
+                result.returncode == 1 and "has not recorded" in result.stderr and "in this clone" in result.stderr, result.stdout + result.stderr)
+        result = git(work, "push", "origin", "main", env={"GIT_CONFIG_GLOBAL": str(global_file), "GIT_CONFIG_COUNT": "1",
+                                                          "GIT_CONFIG_KEY_0": "privatenames.maintainer", "GIT_CONFIG_VALUE_0": "false"}, check=False)
+        verdict("V8 red: false given for the command through GIT_CONFIG_*, with nothing in the clone, does not record a contributor: the push is refused as unrecorded",
+                result.returncode == 1 and "has not recorded" in result.stderr, result.stdout + result.stderr)
+        result = git(work, "push", "origin", "main", env={"GIT_CONFIG_GLOBAL": str(global_file), "GIT_CONFIG_COUNT": "1",
+                                                          "GIT_CONFIG_KEY_0": "privatenames.maintainer", "GIT_CONFIG_VALUE_0": "true"}, check=False)
+        verdict("V8 red: true given for the command records a maintainer, whose push without a list is refused",
+                result.returncode == 1 and "is marked a maintainer clone" in result.stderr, result.stdout + result.stderr)
+        git(work, "config", "privatenames.maintainer", "false")
+        new_commit(work, content="y\n")
+        result = git(work, "push", "origin", "main", env={"GIT_CONFIG_GLOBAL": str(global_file)}, check=False)
+        verdict("V8 green: a value in the clone's own configuration counts", result.returncode == 0 and "contributor" in result.stderr, result.stdout + result.stderr)
+        global_file.write_text("[privatenames]\n\tmaintainer = true\n")
+        git(work, "config", "--unset", "privatenames.maintainer")
+        out = subprocess.run([sys.executable, str(work / "scripts" / "scan_private_names.py"), "maintainer"], cwd=work, capture_output=True, text=True,
+                             env={**os.environ, "GIT_CONFIG_GLOBAL": str(global_file)})
+        verdict("V8 red: the scanner reads a global true as unset", out.stdout.strip() == "unset", out.stdout + out.stderr)
+
+    # The list's path counts only from the clone's own configuration or one
+    # command's: a global path with no local one is unset, so a maintainer's
+    # clone refuses the push rather than scanning against a user-wide list.
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp), list_text=None, maintainer="true")
+        global_list = Path(tmp) / "global-names.txt"
+        global_list.write_text(f"{SENTINEL}\n")
+        global_file = Path(tmp) / "global-gitconfig"
+        global_file.write_text(f"[privatenames]\n\tfile = {global_list}\n")
+        new_commit(work)
+        result = git(work, "push", "origin", "main", env={"GIT_CONFIG_GLOBAL": str(global_file)}, check=False)
+        verdict("V8 red: a global privatenames.file with no local one counts as unset, and a maintainer's clone refuses the push",
+                result.returncode == 1 and "privatenames.file is not set" in result.stderr, result.stdout + result.stderr)
+        result = git(work, "push", "origin", "main", env={"GIT_CONFIG_GLOBAL": str(global_file), "GIT_CONFIG_COUNT": "1",
+                                                          "GIT_CONFIG_KEY_0": "privatenames.file", "GIT_CONFIG_VALUE_0": str(global_list)}, check=False)
+        verdict("V8 green: the same path given for the command counts", result.returncode == 0, result.stdout + result.stderr)
+
+
+def case_skip_instructions() -> None:
+    """A commit message that would make GitHub skip workflows is refused by the
+    pre-push scan, in any case and in each spelling, and so is a skip-checks
+    trailer; an ordinary message mentioning CI passes."""
+    spellings = ["[skip ci]", "[CI Skip]", "[no ci]", "[Skip Actions]", "[actions skip]"]
+    for spelling in spellings + ["skip-checks trailer"]:
+        with tempfile.TemporaryDirectory() as tmp:
+            work, remote, _ = make_clone(Path(tmp))
+            message = "docs(readme): edit\n\nskip-checks: true" if spelling == "skip-checks trailer" else f"docs(readme): edit {spelling}"
+            new_commit(work, message=message)
+            code, out = push(work, "main")
+            verdict(f"V8 red: a commit message carrying {spelling} is refused by the push scan", code == 1 and "skip workflows" in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        new_commit(work, message="docs(readme): explain the skip rules of ci")
+        code, out = push(work, "main")
+        verdict("V8 green: a message that mentions CI without a skip instruction passes", code == 0, out)
+
+
+def case_verbatim_list() -> None:
+    """Text that holds an entry of the list verbatim is refused, whatever the
+    entry matches: an entry written as a regular expression need not match its
+    own text, so a copy of the list, or an entry pasted into a message, would
+    otherwise pass. Every entry that is not a plain literal is looked for so, in
+    a file with no exemption and in a commit message; a plain literal is left to
+    the ordinary scan, so a file line exempted for it stays exempted."""
+    listed = f"# synthetic names\n\\b{SENTINEL}\\b\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, list_file = make_clone(Path(tmp), list_text=listed)
+        entry = listed.splitlines()[1]
+        verdict("(setup: the entry with word boundaries does not match the list's own text)",
+                re.search(entry, listed, re.IGNORECASE) is None, listed)
+        (work / "docs").mkdir()
+        (work / "docs" / "copied-list.txt").write_bytes(list_file.read_bytes())
+        exempt(work, ("docs/copied-list.txt", f"\\b{SENTINEL}\\b"), where="info")
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add a file")
+        code, out = push(work, "main")
+        verdict("V8 red: a file holding the list's bytes verbatim is refused, even with its line exempted", code == 1 and "verbatim" in out, out)
+        verdict("V8 red: ... and the finding does not print the entry", SENTINEL not in out, out)
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, list_file = make_clone(Path(tmp), list_text=listed)
+        (work / "docs").mkdir()
+        (work / "docs" / "UPPER.txt").write_text(f"see \\B{SENTINEL.upper()}\\B here\n")
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add a file")
+        code, out = push(work, "main")
+        verdict("V8 red: ... in any case", code == 1 and "verbatim" in out, out)
+
+    # An anchored entry that matches its own source in isolation, but not the
+    # whole list file, where the anchors fall elsewhere: a copy of that list,
+    # staged byte for byte, is refused.
+    anchored = f"# a synthetic comment\n\\A.{{0,20}}{SENTINEL}.{{0,9}}\\Z\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, list_file = make_clone(Path(tmp), list_text=anchored)
+        entry = anchored.splitlines()[1]
+        verdict("(setup: the anchored entry matches its own source, and not the whole list file)",
+                re.search(entry, entry, re.IGNORECASE) is not None and re.search(entry, anchored, re.IGNORECASE) is None, anchored)
+        (work / "names-copy.txt").write_bytes(list_file.read_bytes())
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add a file")
+        code, out = push(work, "main")
+        verdict("V8 red: a byte-for-byte copy of a list whose anchored entry matches its own source is refused as verbatim",
+                code == 1 and "verbatim" in out, out)
+
+    # A plain literal stays with the ordinary scan: an exempted line holding it
+    # stays exempted.
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, list_file = make_clone(Path(tmp))
+        line = f"shared template line naming {SENTINEL}"
+        (work / "docs").mkdir()
+        (work / "docs" / "template.txt").write_text(line + "\n")
+        exempt(work, ("docs/template.txt", line), where="info")
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "docs(repo): add a shared template line")
+        code, out = push(work, "main")
+        verdict("V8 green: a file line exempted for a plain-literal entry stays exempted", code == 0, out)
+
+    # The same check on text: the scanner's text command, which the pull-request
+    # workflow runs on the title and the body, ...
+    with tempfile.TemporaryDirectory() as tmp:
+        list_file = Path(tmp) / "names.txt"
+        list_file.write_text(listed)
+        result = subprocess.run([sys.executable, str(REPO_ROOT / "scripts" / "scan_private_names.py"), "text", "--list", str(list_file),
+                                 "--label", "the pull request body"], input=f"Review note: the entry \\b{SENTINEL}\\b matched.", capture_output=True, text=True)
+        verdict("V8 red: the text scan (the workflow's title and body check) refuses a list entry pasted verbatim",
+                result.returncode == 1 and "the pull request body matches" in result.stderr and SENTINEL not in result.stderr, result.stdout + result.stderr)
+    # ... and a word-boundary entry pasted into a commit message.
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, list_file = make_clone(Path(tmp), list_text=listed)
+        new_commit(work, message=f"docs(readme): edit\n\nThe list entry was \\b{SENTINEL}\\b here.")
+        code, out = push(work, "main")
+        verdict("V8 red: a list entry pasted verbatim into a commit message is refused at pre-push", code == 1 and "message" in out, out)
+        verdict("V8 red: ... and the finding does not print the entry", SENTINEL not in out, out)
+
+
+def case_origin_only() -> None:
+    """Every local check reads origin through its fetch URL, so the hook takes a
+    push to origin only, to exactly that URL: a push to a second remote, to an
+    explicit URL, or through a pushurl that names another URL is refused."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        new_commit(work)
+        git(work, "remote", "add", "mirror", str(remote))
+        result = git(work, "push", "mirror", "main", check=False)
+        verdict("V8 red: a push to a second remote is refused", result.returncode == 1 and "other than origin" in result.stderr, result.stderr)
+        result = git(work, "push", str(remote), "main", check=False)
+        verdict("V8 red: a push to an explicit URL is refused", result.returncode == 1 and "other than origin" in result.stderr, result.stderr)
+        hook = installed(work) / "pre-push"
+        other = subprocess.run(["bash", str(hook), "origin", str(Path(tmp) / "elsewhere.git")], cwd=work, input="", capture_output=True, text=True)
+        verdict("V8 red: a push named origin whose URL is not origin's fetch URL is refused",
+                other.returncode == 1 and "other than the one every local check reads" in other.stderr, other.stderr)
+        # The reviewer's case: fetch URL A, push URL B. The checks would read A
+        # while the push lands on B.
+        other_remote = Path(tmp) / "push-here.git"
+        git(Path(tmp), "init", "-q", "--bare", "-b", "main", str(other_remote))
+        git(work, "config", "remote.origin.pushurl", str(other_remote))
+        code, out = push(work, "main")
+        verdict("V8 red: with a pushurl that differs from the fetch URL, the push is refused and says to remove the pushurl",
+                code == 1 and "remote.origin.pushurl" in out, out)
+        verdict("V8 red: ... and nothing reached the push URL", git(other_remote, "rev-parse", "--verify", "--quiet", "refs/heads/main", check=False).returncode != 0, "")
+        git(work, "config", "remote.origin.pushurl", str(remote))
+        code, out = push(work, "main")
+        verdict("V8 green: a pushurl equal to the fetch URL is the same URL, and the push goes through", code == 0, out)
+        git(work, "config", "--unset", "remote.origin.pushurl")
+        new_commit(work, content="y\n")
+        code, out = push(work, "main")
+        verdict("V8 green: a push to origin with no pushurl goes through", code == 0, out)
+
+
+def case_clone_path_with_pattern_characters() -> None:
+    """A clone at a path holding '[1]' keeps the copy make install named, so the
+    push is still scanned."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "clone[1]"
+        root.mkdir()
+        work, remote, _ = make_clone(root)
+        verdict("(setup: core.hooksPath names a copy that exists, under a path holding '[1]')",
+                "[1]" in str(installed(work)) and (installed(work) / "pre-push").is_file(), str(installed(work)))
+        git(work, "checkout", "-q", "-b", "docs/leak")
+        new_commit(work, content=f"names {SENTINEL}\n")
+        code, out = push(work, "docs/leak")
+        verdict("V8 red: in a clone at a path holding '[1]', the pre-push scan runs and refuses a private name",
+                code == 1 and "private name" in out, out)
+
+
+def case_installed_hooks() -> None:
+    """`make install` puts the hooks, with the scripts they run, in the git
+    directory. Checking out an older commit whose tracked hook only refuses
+    release tags, or the empty root, which has no hook at all, changes nothing:
+    the push is still scanned."""
+    with tempfile.TemporaryDirectory() as tmp:
+        work, remote, _ = make_clone(Path(tmp))
+        verdict("(setup: core.hooksPath is the installed copy in the git directory)",
+                installed(work).parent == (work / ".git" / "engrava-hooks.d").resolve() and installed(work).is_dir(), str(installed(work)))
+        # An older commit whose tracked pre-push refuses release tags and nothing else.
+        (work / ".githooks" / "pre-push").write_text(
+            "#!/usr/bin/env bash\nwhile read -r l s r o; do case \"$r\" in refs/tags/*--v*) exit 1 ;; esac; done\nexit 0\n")
+        for extra in (work / "scripts").iterdir():
+            extra.unlink()
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", "chore(repo): an older layout with a tag-only hook")
+        git(work, "branch", "older")
+        git(work, "reset", "-q", "--hard", "HEAD~1")
+        git(work, "checkout", "-q", "-b", "docs/leak")
+        new_commit(work, content=f"names {SENTINEL}\n")
+        git(work, "checkout", "-q", "older")
+        verdict("(setup: the primary working tree now holds the older tag-only hook and no scripts)",
+                "refs/tags" in (work / ".githooks" / "pre-push").read_text() and not (work / "scripts").exists(), "")
+        code, out = push(work, "docs/leak")
+        verdict("V8 red: after checking out an older commit in the primary working tree, a branch push is still fully scanned",
+                code == 1 and "private name" in out, out)
+        empty_tree = subprocess.run(["git", "mktree"], cwd=work, input="", capture_output=True, text=True, check=True).stdout.strip()
+        root = git(work, "commit-tree", empty_tree, "-m", "chore(repo): the empty root").stdout.strip()
+        git(work, "checkout", "-q", "--detach", root)
+        verdict("(setup: the primary working tree is the empty root, with no hook file)", not (work / ".githooks").exists(), "")
+        code, out = push(work, "docs/leak")
+        verdict("V8 red: after checking out the empty root, the hook is still there and the push is still scanned",
+                code == 1 and "private name" in out, out)
+        git(work, "checkout", "-q", "main")
+        code, out = push(work, "main")
+        verdict("V8 green: a clean push goes through", code == 0, out)
 
 
 def main() -> int:
-    if not PRE_PUSH_HOOK.exists():
-        print(f"✗ {PRE_PUSH_HOOK} does not exist -- nothing to test", file=sys.stderr)
-        return 1
-
-    case_first_release_pushes_cleanly()
-    case_invalid_next_release_is_refused_and_not_pushed()
-    case_name_only_tag_for_nested_unit_is_refused()
-    case_tag_version_mismatches_manifest_is_refused()
-    case_divergent_counterpart_in_same_push_is_refused()
-    case_malformed_dependency_specifier_is_refused_at_push_time()
-    case_counterpart_not_in_this_push_is_refused()
-    case_plugin_json_duplicate_refused_by_hooks_own_resolution()
-    case_marketplace_manifest_invalid_refused_at_push_time()
-    case_mcp_hidden_duplicate_refused_at_push_time()
-    case_name_collision_via_duplicate_name_key_does_not_misresolve()
-    case_claude_cli_absent_refuses_the_push()
-    case_loosely_versioned_tag_is_not_release_shaped()
-    case_trailing_suffix_after_version_is_not_release_shaped()
-    case_host_validator_refuses_the_six_invalid_shapes()
-    case_host_validator_strict_flag_matters()
-    case_host_validator_checks_the_unit_directly_not_only_the_marketplace_root()
-
+    case_release_tags()
+    case_scan()
+    case_exemptions()
+    case_coverage()
+    case_round4()
+    case_raw_object()
+    case_unreadable_files()
+    case_byte_order_mark()
+    case_encoded_payloads()
+    case_list_encoding()
+    case_role_scope()
+    case_skip_instructions()
+    case_verbatim_list()
+    case_origin_only()
+    case_installed_hooks()
+    case_clone_path_with_pattern_characters()
     if FAILURES:
-        print(f"✗ pre-push release guard: {FAILURES} case(s) did not behave as required", file=sys.stderr)
+        print(f"✗ pre-push hook: {FAILURES} case(s) did not behave as required", file=sys.stderr)
         return 1
-    print("✓ pre-push release guard: all cases behave as required")
+    print("✓ pre-push hook: all cases behave as required")
     return 0
 
 

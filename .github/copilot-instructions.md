@@ -10,7 +10,7 @@ License: MIT. Primary language: JSON + Markdown.
 - Use **Conventional Commits 1.0.0**: `<type>(<scope>): <description>`. See `CLAUDE.md` for the type table.
 - Use only durable public identifiers: this repo's release tags (`vX.Y.Z`), this repo's GitHub issue/PR numbers (`#N`), and locally-documented ADRs (`docs/adr/ADR-NNN-*.md` after the file exists here).
 - Generic feature descriptions are welcome; concise imperative subject lines preferred (max 72 chars).
-- Default PR target: `main`. This repo has no permanent `dev` branch, no release-trigger branch, and no semantic-release flow.
+- PR target: `main`, the only permanent branch, which is what users install. A change to `plugins/engrava/` or the marketplace manifest is released by a maintainer through a pull request from a `release/engrava-vX.Y.Z` branch; a change that leaves those alone goes through the no-release lane, which has rules of its own: its commits are all of the types `ci`, `docs`, `chore`, `test`, `build`, `refactor` or `style`; a tracked `.gitattributes` change that alters the attributes of an installed file counts as a change to what users install; and the lane opens only once the first release has been installed and checked. Read "Branches and pull requests" in `CONTRIBUTING.md` before opening one. Never create or push a release tag (`engrava--vX.Y.Z`); the release workflow does.
 
 ## Branch names
 

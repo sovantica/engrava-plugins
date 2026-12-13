@@ -19,6 +19,8 @@ Exit 0 = every case behaved as required. Exit 1 = at least one did not.
 
 from __future__ import annotations
 
+import isolate  # noqa: F401  (first: the caller's git configuration must not leak into a test)
+
 import json
 import subprocess
 import sys
@@ -89,12 +91,6 @@ def set_version(repo: Path, unit: str, version: str) -> None:
     write_json(path, data)
 
 
-def tag_path_shaped(repo: Path, unit: str, version: str, at: str) -> str:
-    name = f"{unit}/v{version}"
-    sh(repo, "git", "tag", name, at)
-    return name
-
-
 def tag_name_shaped(repo: Path, plugin_name: str, version: str, at: str, annotated: bool = True) -> str:
     name = f"{plugin_name}--v{version}"
     if annotated:
@@ -104,9 +100,10 @@ def tag_name_shaped(repo: Path, plugin_name: str, version: str, at: str, annotat
     return name
 
 
-def run_guard(repo: Path, unit: str, head: str = "HEAD") -> tuple[int, str]:
+def run_guard(repo: Path, unit: str, head: str = "HEAD", main_ref: str | None = None) -> tuple[int, str]:
+    extra = ["--main-ref", main_ref] if main_ref else []
     result = subprocess.run(
-        [sys.executable, str(GUARD), "verify", unit, "--repo-root", str(repo), "--head-ref", head],
+        [sys.executable, str(GUARD), "verify", unit, "--repo-root", str(repo), "--head-ref", head, *extra],
         capture_output=True,
         text=True,
     )
@@ -136,7 +133,6 @@ NAME = "engrava"
 def base_repo(root: Path, base_version: str = "0.1.0") -> tuple[Path, str]:
     repo = init_repo(root)
     base_commit = scaffold(repo, {UNIT: NAME}, {UNIT: base_version})
-    tag_path_shaped(repo, UNIT, base_version, base_commit)
     tag_name_shaped(repo, NAME, base_version, base_commit, annotated=True)
     return repo, base_commit
 
@@ -169,7 +165,7 @@ def case_2_ordering_refuses_equal_and_lower() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         repo, base = base_repo(Path(tmp))
         branch_from(repo, base, "equal")
-        (repo / "NOTES.md").write_text("attempting a same-version release\n")
+        (repo / UNIT / "NOTES.md").write_text("attempting a same-version release\n")
         commit(repo, "chore(plugin): re-declare the version")
         code, out = run_guard(repo, UNIT, "equal")
         expect("case 2: version equal to the last release tag is refused", code, out, 1, "not strictly greater")
@@ -195,75 +191,48 @@ def case_3_first_release_literal() -> None:
         expect("case 3: first release refuses 0.2.0 with no tag present", code, out, 1, "REFUSED")
 
 
-def case_3b_tag_pairing() -> None:
+def case_3b_one_tag_per_release() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         repo, base = base_repo(Path(tmp))
         branch_from(repo, base, "feat-branch")
         set_version(repo, UNIT, "0.2.0")
         commit(repo, "feat(memory): add a new tool")
         code, out = run_guard(repo, UNIT, "feat-branch")
-        expect(
-            "case 3b: both tags at one commit (annotated name-shaped + lightweight path-shaped) is accepted",
-            code,
-            out,
-            0,
-            "OK",
-        )
+        expect("case 3b: the one annotated release tag is the baseline, and a minor bump passes", code, out, 0, "OK")
 
-    # Name-shaped tag only -- the state a contributor reaches running the
-    # host's `claude plugin tag` on its own.
+    # A lightweight tag is read the same way.
     with tempfile.TemporaryDirectory() as tmp:
         repo = init_repo(Path(tmp))
         base = scaffold(repo, {UNIT: NAME}, {UNIT: "0.1.0"})
-        tag_name_shaped(repo, NAME, "0.1.0", base, annotated=True)
+        tag_name_shaped(repo, NAME, "0.1.0", base, annotated=False)
         branch_from(repo, base, "feat-branch")
         set_version(repo, UNIT, "0.2.0")
         commit(repo, "feat(memory): add a new tool")
         code, out = run_guard(repo, UNIT, "feat-branch")
-        expect(
-            "case 3b: name-shaped tag only is refused, naming the missing path-shaped tag",
-            code,
-            out,
-            1,
-            "engrava/v0.1.0",
-        )
+        expect("case 3b: a lightweight release tag is the baseline too", code, out, 0, "OK")
 
-    # Path-shaped tag only.
+    # A path-shaped tag is an ordinary tag: it is not a release and not a baseline.
     with tempfile.TemporaryDirectory() as tmp:
         repo = init_repo(Path(tmp))
         base = scaffold(repo, {UNIT: NAME}, {UNIT: "0.1.0"})
-        tag_path_shaped(repo, UNIT, "0.1.0", base)
+        sh(repo, "git", "tag", f"{UNIT}/v0.1.0", base)
         branch_from(repo, base, "feat-branch")
         set_version(repo, UNIT, "0.2.0")
         commit(repo, "feat(memory): add a new tool")
         code, out = run_guard(repo, UNIT, "feat-branch")
-        expect(
-            "case 3b: path-shaped tag only is refused, naming the missing name-shaped tag",
-            code,
-            out,
-            1,
-            "engrava--v0.1.0",
-        )
+        expect("case 3b: a path-shaped tag alone is no release, so 0.2.0 is refused as a first release", code, out, 1, "first release")
 
-    # Both present, divergent commits.
+    # The newest of several tags is the baseline.
     with tempfile.TemporaryDirectory() as tmp:
-        repo = init_repo(Path(tmp))
-        base = scaffold(repo, {UNIT: NAME}, {UNIT: "0.1.0"})
-        (repo / "README.md").write_text("unrelated follow-up\n")
-        second = commit(repo, "docs: unrelated follow-up")
-        tag_path_shaped(repo, UNIT, "0.1.0", base)
-        tag_name_shaped(repo, NAME, "0.1.0", second, annotated=True)
-        branch_from(repo, second, "feat-branch")
+        repo, base = base_repo(Path(tmp))
         set_version(repo, UNIT, "0.2.0")
-        commit(repo, "feat(memory): add a new tool")
-        code, out = run_guard(repo, UNIT, "feat-branch")
-        expect(
-            "case 3b: both tags present but on different commits is refused as divergent",
-            code,
-            out,
-            1,
-            "different commits",
-        )
+        second = commit(repo, "feat(memory): add a new tool")
+        tag_name_shaped(repo, NAME, "0.2.0", second, annotated=True)
+        branch_from(repo, second, "next")
+        set_version(repo, UNIT, "0.2.1")
+        commit(repo, "fix(memory): correct a detail")
+        code, out = run_guard(repo, UNIT, "next")
+        expect("case 3b: the newest release tag is the baseline", code, out, 0, "0.2.0 -> 0.2.1")
 
 
 def case_a_rename_refused() -> None:
@@ -278,20 +247,12 @@ def case_a_rename_refused() -> None:
     carries a breaking marker (guard 1 still governs bump SIZE for a marked
     change; it does not make a rename resolvable).
 
-    An alias name-shaped tag ("engrava-renamed--v0.1.0") is planted at the
-    SAME baseline commit, under the NEW name, alongside the normal
-    "engrava--v0.1.0" tag base_repo() already cuts. Without it, disabling
-    the name-equality check inside `resolve_baseline` still passes this
-    case for the WRONG reason: with no tag under the new name at all,
-    `resolve_baseline` would still refuse at its "no matching --v0.1.0 tag"
-    branch regardless of whether the name check ran. With the alias tag in
-    place, a fully-paired baseline resolves under the new name at 0.1.0 --
-    the mutation described above then has nothing else left to refuse on,
-    so only an intact name-equality check makes this case behave as
-    required."""
+    The release tag is only found under the name the head declares, so a
+    rename must not read as "no release yet": the baseline search therefore
+    also looks for a release of this unit under another name and refuses,
+    naming the rename, when it finds one."""
     with tempfile.TemporaryDirectory() as tmp:
-        repo, base = base_repo(Path(tmp))  # tags "engrava" v0.1.0, both shapes, at `base`
-        tag_name_shaped(repo, "engrava-renamed", "0.1.0", base, annotated=True)
+        repo, base = base_repo(Path(tmp))  # tags "engrava--v0.1.0" at `base`
         branch_from(repo, base, "renamed")
         plugin_json = repo / UNIT / ".claude-plugin" / "plugin.json"
         manifest = json.loads(plugin_json.read_text())
@@ -309,27 +270,6 @@ def case_a_rename_refused() -> None:
             "case A: a plugin rename between the baseline release and head is refused outright, "
             "even with a fully-paired baseline resolvable under the new name",
             code, out, 1, "rename",
-        )
-
-
-def case_b_unpaired_newer_name_tag_refused() -> None:
-    """An unpaired, newer name-shaped tag existing alongside an OLDER, fully
-    paired release must not let that older pair silently stand in as the
-    baseline. The malformed, higher-versioned state (someone ran
-    `claude plugin tag` for the next release without cutting its path-shaped
-    counterpart) must itself be refused, not quietly skipped past."""
-    with tempfile.TemporaryDirectory() as tmp:
-        repo, base = base_repo(Path(tmp))  # a fully valid 0.1.0 pair at `base`
-        (repo / "NOTES.md").write_text("an in-flight release attempt\n")
-        stray_commit = commit(repo, "chore(plugin): prepare an in-flight release")
-        tag_name_shaped(repo, NAME, "0.2.0", stray_commit, annotated=True)  # name tag only -- no path tag
-        branch_from(repo, stray_commit, "candidate")
-        set_version(repo, UNIT, "0.1.1")
-        commit(repo, "fix(memory): unrelated fix")
-        code, out = run_guard(repo, UNIT, "candidate")
-        expect(
-            "case B: an unpaired newer name-shaped tag is refused rather than silently using the older path baseline",
-            code, out, 1, "REFUSED",
         )
 
 
@@ -421,32 +361,33 @@ def case_6b_multistep_jump_refused() -> None:
         )
 
 
-def case_7_no_release_types() -> None:
+def case_7_commits_outside_the_surface() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         repo, base = base_repo(Path(tmp))
         branch_from(repo, base, "unchanged")
         (repo / "NOTES.md").write_text("attempting a release at the unchanged version\n")
-        commit(repo, "chore(plugin): re-declare the version")
-        code, out = run_guard(repo, UNIT, "unchanged")
-        expect(
-            "case 7: no-release-type range refuses a release at the unchanged version",
-            code,
-            out,
-            1,
-            "not strictly greater",
-        )
+        commit(repo, "fix(scripts): change something outside the bundle")
+        code, out = run_guard(repo, UNIT, "unchanged", main_ref=base)
+        expect("case 7: no net change on the installed surface keeps the last version", code, out, 0, "no release is due")
 
-        branch_from(repo, base, "increased")
+        branch_from(repo, base, "bumped-by-docs-outside")
+        (repo / "NOTES.md").write_text("only a note\n")
+        commit(repo, "docs(repo): add a note")
         set_version(repo, UNIT, "0.1.1")
-        commit(repo, "test(memory): add a regression test")
-        code, out = run_guard(repo, UNIT, "increased")
-        expect(
-            "case 7: no-release-type range refuses an increased version (the discriminating half)",
-            code,
-            out,
-            1,
-            "REFUSED",
-        )
+        commit(repo, "chore(plugin): bump with nothing else behind it")
+        code, out = run_guard(repo, UNIT, "bumped-by-docs-outside", main_ref=base)
+        expect("case 7: a version edit alone is a change on the installed surface, so a patch", code, out, 0, "PATCH")
+
+        branch_from(repo, base, "surface-docs")
+        (repo / UNIT / "README.md").write_text("a docs change inside the bundle\n")
+        commit(repo, "docs(readme): correct the readme")
+        code, out = run_guard(repo, UNIT, "surface-docs", main_ref=base)
+        expect("case 7: a docs commit inside the bundle without a bump is refused", code, out, 1, "not strictly greater")
+
+        set_version(repo, UNIT, "0.1.1")
+        commit(repo, "chore(plugin): bump")
+        code, out = run_guard(repo, UNIT, "surface-docs", main_ref=base)
+        expect("case 7: a docs commit inside the bundle is a patch", code, out, 0, "PATCH")
 
 
 def case_8_above_1_0_0() -> None:
@@ -504,9 +445,7 @@ OTHER_NAME = "other"
 def two_unit_repo(root: Path) -> tuple[Path, str]:
     repo = init_repo(root)
     base = scaffold(repo, {UNIT: NAME, OTHER_UNIT: OTHER_NAME}, {UNIT: "0.1.0", OTHER_UNIT: "0.1.0"})
-    tag_path_shaped(repo, UNIT, "0.1.0", base)
     tag_name_shaped(repo, NAME, "0.1.0", base, annotated=True)
-    tag_path_shaped(repo, OTHER_UNIT, "0.1.0", base)
     tag_name_shaped(repo, OTHER_NAME, "0.1.0", base, annotated=True)
     return repo, base
 
@@ -628,11 +567,11 @@ def case_11_unit_attribution() -> None:
         commit(repo, "fix(memory): unrelated small fix in THIS unit")
         code, out = run_guard(repo, UNIT, "own-entry-rename-minor")
         expect(
-            "case 11d: the same marked rename of THIS unit's own entry accepts a MINOR release",
+            "case 11d: the same marked rename of THIS unit's own entry is refused: the only release is named engrava",
             code,
             out,
-            0,
-            "OK",
+            1,
+            "only release is 'engrava'",
         )
 
 
@@ -955,7 +894,7 @@ def case_14_manifest_structural_findings() -> None:
         code, out = run_guard(repo, UNIT)
         expect(
             "case 14i: a missing `.mcp.json` is refused, not treated as nothing to check",
-            code, out, 1, "the file is absent or unreadable",
+            code, out, 1, "the file is absent at this ref",
         )
 
 
@@ -1620,18 +1559,39 @@ def case_23_package_prefix_not_miscounted() -> None:
         )
 
 
+def case_24_destination_branch_version() -> None:
+    """The pre-push hook passes the version a staging branch's destination ref
+    names. The guard refuses unless the pushed head declares that version."""
+    with tempfile.TemporaryDirectory() as tmp:
+        repo, base = base_repo(Path(tmp))
+        branch_from(repo, base, "release/engrava-v0.1.1")
+        (repo / UNIT / "notes.md").write_text("a fix\n")
+        set_version(repo, UNIT, "0.1.1")
+        commit(repo, "fix(plugin): a fix")
+        for branch_version, want, needle, label in (
+            ("0.1.1", 0, "OK", "V4 green: a destination branch naming the declared version passes"),
+            ("0.2.0", 1, "destination branch names '0.2.0'", "V4 red: a destination branch naming another version is refused, naming both"),
+            ("0.1.0", 1, "destination branch names '0.1.0'", "V4 red: ... and so is one naming the last release"),
+        ):
+            result = subprocess.run(
+                [sys.executable, str(GUARD), "verify", UNIT, "--repo-root", str(repo), "--head-ref", "HEAD", "--main-ref", base,
+                 "--branch-version", branch_version],
+                capture_output=True, text=True,
+            )
+            expect(label, result.returncode, result.stdout + result.stderr, want, needle)
+
+
 def main() -> int:
     case_1_marked_commit_ordering_and_magnitude()
     case_2_ordering_refuses_equal_and_lower()
     case_3_first_release_literal()
-    case_3b_tag_pairing()
+    case_3b_one_tag_per_release()
     case_a_rename_refused()
-    case_b_unpaired_newer_name_tag_refused()
     case_4_fix_and_perf_both_patch()
     case_5_feat_requires_minor()
     case_6_oversized_bump_refused()
     case_6b_multistep_jump_refused()
-    case_7_no_release_types()
+    case_7_commits_outside_the_surface()
     case_8_above_1_0_0()
     case_9_real_semver_comparison()
     case_11_unit_attribution()
@@ -1647,6 +1607,7 @@ def main() -> int:
     case_21_utf8_and_depth()
     case_22_depth_boundary_is_inclusive_of_exactly_100()
     case_23_package_prefix_not_miscounted()
+    case_24_destination_branch_version()
 
     if FAILURES:
         print(f"✗ release-version guard: {FAILURES} case(s) did not behave as required", file=sys.stderr)

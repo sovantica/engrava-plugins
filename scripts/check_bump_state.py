@@ -96,12 +96,12 @@ message contradict the other's about the same change.
 
 ## Baseline
 
-The unit's last **path-shaped** release tag (`<unit>/vX.Y.Z`) — not the
-name-shaped one, and not a merge base or a commit's parent. Unlike guard 1,
-this guard does not itself enforce the tag *pairing* rule; that is guard 1's
-job, and re-checking it here would let the two guards disagree about what
-counts as a valid baseline. `--base-ref` overrides tag resolution, for
-testing against an explicit commit.
+The unit's newest release tag (`<name>--vX.Y.Z`), resolved by
+`plugin_release_lib.resolve_baseline`, the same way the release-version guard
+resolves it. The commits that count are the ones the classifier counts: those
+that survive revert cancellation and touch the unit's surface, so a breaking
+marker on a commit a later revert cancelled exempts nothing. `--base-ref`
+overrides tag resolution, for testing against an explicit commit.
 
 **No baseline (first release): passes with an explicit message.** There is
 nothing to compare against, so this guard does not — and must not be read
@@ -128,12 +128,15 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from plugin_release_lib import (
+    exit_on_git_error,
+    one_line,
     MARKETPLACE_REL,
     GitError,
     RangeSyntaxError,
     VersionRange,
-    commits_in_range,
     any_breaking_marker,
+    classify_release,
+    commits_in_range,
     dependency_arg_count,
     find_dependency_arg,
     is_dependency_arg,
@@ -141,12 +144,15 @@ from plugin_release_lib import (
     marketplace_manifest_findings,
     mcp_dependency_shape_findings,
     path_exists_at,
-    path_shaped_tags,
     range_is_subset,
     read_json_at,
     repo_root_from,
     unit_relative_path,
-    unit_surface_commits,
+    refuse_unless_remote_state,
+    resolve_main_ref,
+    stale_revert_problems,
+    surviving_surface_commits,
+    unproven_revert_problems,
 )
 
 Component = tuple[str, str]  # (kind, name)
@@ -220,12 +226,15 @@ def load_state(repo_root: Path, ref: str, unit_rel: str) -> UnitState:
 def _component_renames(
     repo_root: Path, base_ref: str, head_ref: str, unit_rel: str
 ) -> set[tuple[Component, Component]]:
-    """Pure renames (`R100`) inside skills/commands/agents between two refs."""
+    """Pure renames (`R100`) inside skills/commands/agents between two refs. A
+    diff git cannot produce raises `GitError`: it is never an empty set of
+    renames."""
     result = subprocess.run(
         [
             "git",
             "diff",
             "--name-status",
+            "-z",
             "-M100%",
             base_ref,
             head_ref,
@@ -236,11 +245,13 @@ def _component_renames(
         ],
         cwd=repo_root,
         capture_output=True,
-        text=True,
         check=False,
     )
     if result.returncode != 0:
-        return set()
+        raise GitError(
+            f"the component rename check could not compare {base_ref} with {head_ref}: "
+            + (result.stderr.decode("utf-8", "replace").strip() or f"git diff exited {result.returncode}")
+        )
 
     def identity(path: str) -> Component | None:
         rel = path[len(unit_rel) + 1 :]
@@ -257,13 +268,19 @@ def _component_renames(
         return None
 
     renames = set()
-    for line in result.stdout.splitlines():
-        fields = line.split("\t")
-        if len(fields) != 3 or not fields[0].startswith("R"):
-            continue
-        old_id, new_id = identity(fields[1]), identity(fields[2])
-        if old_id and new_id and old_id != new_id:
-            renames.add((old_id, new_id))
+    # `-z`: NUL-separated, so a name with non-ASCII characters is not quoted.
+    fields = [f.decode("utf-8", "replace") for f in result.stdout.split(b"\0")]
+    index = 0
+    while index < len(fields):
+        status = fields[index]
+        if status.startswith(("R", "C")) and index + 2 < len(fields):
+            if status.startswith("R"):
+                old_id, new_id = identity(fields[index + 1]), identity(fields[index + 2])
+                if old_id and new_id and old_id != new_id:
+                    renames.add((old_id, new_id))
+            index += 3
+        else:
+            index += 2
     return renames
 
 
@@ -416,10 +433,13 @@ def _diff_servers(old_servers: dict, new_servers: dict, skip_keys: set[str]) -> 
         # portion arm 2 compares. Arm 2 alone governs that argument's value;
         # if this arm also read it, widening the range would have to both
         # pass (arm 2) and refuse (a changed argument string) at once.
-        def _strip_dependency_arg(args: list[str]) -> list[str]:
-            return [arg for arg in args if not is_dependency_arg(arg, "engrava-mcp")]
+        def _positional(args: list[str]) -> list[str]:
+            # The specifier's VALUE is arm 2's alone, but its POSITION is part of the
+            # command: it is replaced by a marker where it stands, so a swap of the
+            # specifier and the executable (or any move) is a changed argument list.
+            return ["<engrava-mcp specifier>" if is_dependency_arg(arg, "engrava-mcp") else arg for arg in args]
 
-        if _strip_dependency_arg(old_args) != _strip_dependency_arg(new_args):
+        if _positional(old_args) != _positional(new_args):
             findings.append(
                 f"arm 11 (changed server arguments): mcpServers.{key}.args "
                 f"{old_args!r} -> {new_args!r}"
@@ -482,7 +502,13 @@ def diff_states(
     return findings, findings_note_only
 
 
-def verify(repo_root: Path, unit_dir: Path, base_ref_override: str | None, head_ref: str) -> int:
+def verify(
+    repo_root: Path,
+    unit_dir: Path,
+    base_ref_override: str | None,
+    head_ref: str,
+    main_ref: str | None = None,
+) -> int:
     unit_rel = unit_relative_path(repo_root, unit_dir)
 
     # Precondition, checked before ANY of this guard's own exemptions --
@@ -529,28 +555,43 @@ def verify(repo_root: Path, unit_dir: Path, base_ref_override: str | None, head_
     if base_ref_override:
         base_ref = base_ref_override
         baseline_label = base_ref_override
+        try:
+            commits = commits_in_range(repo_root, f"{base_ref}..{head_ref}")
+        except GitError as exc:
+            print(f"bump-state guard: could not read the commit range: {one_line(exc)}", file=sys.stderr)
+            return 1
+        surface, pairs = surviving_surface_commits(repo_root, commits, unit_rel)
+        unproven = stale_revert_problems(repo_root, commits) + unproven_revert_problems(repo_root, pairs)
+        if unproven:
+            print("bump-state guard: REFUSED -- the release cannot be classified:", file=sys.stderr)
+            for problem in unproven:
+                print(f"  - {problem}", file=sys.stderr)
+            return 1
     else:
-        tags = path_shaped_tags(repo_root, unit_rel)
-        if not tags:
+        classification = classify_release(repo_root, unit_rel, head_ref, main_ref, allow_rename=True)
+        if classification.problems:
+            print("bump-state guard: REFUSED -- the release cannot be classified:", file=sys.stderr)
+            for problem in classification.problems:
+                print(f"  - {problem}", file=sys.stderr)
+            return 1
+        if classification.baseline is None:
             print(
                 f"bump-state guard: OK -- {unit_rel} has no release tag yet, so there is no "
                 "baseline to compare against. This does not check the first release; it exempts "
                 "it outright, rather than failing open silently or blocking it."
             )
             return 0
-        base_ref = tags[-1].name
-        baseline_label = f"{tags[-1].name} ({tags[-1].version})"
+        base_ref = classification.baseline.tag
+        baseline_label = f"{base_ref} ({classification.baseline.version})"
+        print(
+            f"bump-state guard: classification {classification.outcome} {classification.level.name} "
+            f"{classification.expected if classification.expected else '-'} "
+            f"({len(classification.survivors)} surviving commit(s))"
+        )
+        surface = list(classification.survivors)
 
     old = load_state(repo_root, base_ref, unit_rel)
     new = load_state(repo_root, head_ref, unit_rel)
-
-    try:
-        commits = commits_in_range(repo_root, f"{base_ref}..{head_ref}")
-    except GitError as exc:
-        print(f"bump-state guard: could not read the commit range: {exc}", file=sys.stderr)
-        return 1
-
-    surface = unit_surface_commits(repo_root, commits, unit_rel)
 
     if any_breaking_marker(surface):
         print(
@@ -593,16 +634,26 @@ def main(argv: list[str]) -> int:
         "--base-ref", default=None, help="Override tag resolution with an explicit ref (for testing)."
     )
     verify_parser.add_argument("--head-ref", default="HEAD")
+    verify_parser.add_argument(
+        "--main-ref", default=None, help="Examine the commits since this ref (default: since the newest release tag)."
+    )
+    verify_parser.add_argument(
+        "--default-main-ref", action="store_true", help="Use refs/remotes/origin/main, or refs/heads/main when that does not exist."
+    )
 
     args = parser.parse_args(argv[1:])
     repo_root = args.repo_root.resolve() if args.repo_root else repo_root_from(Path.cwd())
 
     if args.command == "verify":
-        return verify(repo_root, args.unit_dir, args.base_ref, args.head_ref)
+        stale = refuse_unless_remote_state(repo_root, "bump-state guard")
+        if stale is not None:
+            return stale
+        main_ref = resolve_main_ref(repo_root, args.main_ref) if (args.main_ref or args.default_main_ref) else None
+        return verify(repo_root, args.unit_dir, args.base_ref, args.head_ref, main_ref)
 
     parser.error(f"unknown command {args.command!r}")
     return 2
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(exit_on_git_error(main, sys.argv))

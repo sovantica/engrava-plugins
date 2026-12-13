@@ -27,7 +27,9 @@ A commit-message hook is installed locally to give you a fast feedback loop on c
 
 ## Branch hygiene
 
-Branch names: `<type>/<kebab-description>`. Plain English. No internal identifiers. ≤ 50 chars.
+Branch names: `<type>/<kebab-description>`. Plain English. No internal identifiers. ≤ 50 chars. The staging branch of a release is `release/engrava-vX.Y.Z`.
+
+`main` is the only permanent branch and is what users install. A change to `plugins/engrava/` or the marketplace manifest is released: a maintainer takes it into the next release, which reaches `main` as one reviewed pull request. A change that leaves those alone goes through the no-release lane, which has rules of its own: its commits are all of the types `ci`, `docs`, `chore`, `test`, `build`, `refactor` or `style`; a tracked `.gitattributes` change that alters the attributes of an installed file counts as a change to what users install; and the lane opens only once the first release has been installed and checked. Read "Branches and pull requests" in `CONTRIBUTING.md` before opening one. Never create or push a release tag (`engrava--vX.Y.Z`); the release workflow does.
 
 Examples:
 - `feature/priority-signal-hybrid-search`

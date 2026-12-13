@@ -12,7 +12,8 @@
     "docs",
     "readme",
     "changelog",
-    "repo"
+    "repo",
+    "release"
   ],
   "deprecated": []
 }

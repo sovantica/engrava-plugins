@@ -109,6 +109,35 @@ def check_json(root: Path, problems: list[str]) -> int:
     return checked
 
 
+_ARCHIVE_ATTRIBUTE_RE = re.compile(r"(?<![-!\w])export-(ignore|subst)\b")
+
+
+def check_archive_attributes(root: Path, problems: list[str]) -> int:
+    """No tracked `.gitattributes`, at any depth, may set `export-ignore` or
+    `export-subst`. The host validator is handed a `git archive` of the commit,
+    and those attributes make an archive omit files or rewrite their contents, so
+    what it validated would not be what a checkout installs."""
+    checked = 0
+    for path in tracked_files(root):
+        if path.name != ".gitattributes":
+            continue
+        checked += 1
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            problems.append(f"{path.relative_to(root)}: {exc}")
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if _ARCHIVE_ATTRIBUTE_RE.search(line):
+                problems.append(
+                    f"{path.relative_to(root)}:{number}: sets export-ignore or export-subst, so a git archive "
+                    "would differ from a checkout"
+                )
+    return checked
+
+
 def check_seam(root: Path, problems: list[str]) -> None:
     canonical_path = root / CANONICAL_FILE
     readme_path = root / README
@@ -155,6 +184,7 @@ def main() -> int:
 
     checked = check_json(root, problems)
     check_seam(root, problems)
+    check_archive_attributes(root, problems)
 
     if problems:
         print("repo hygiene: FAILED", file=sys.stderr)

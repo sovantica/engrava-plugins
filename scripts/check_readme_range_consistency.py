@@ -110,12 +110,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from plugin_release_lib import (
+    GitError,
     RangeSyntaxError,
     VersionRange,
+    exit_on_git_error,
     find_dependency_arg,
     find_dependency_arg_with_extras,
     list_tracked_entries_at,
     mcp_dependency_shape_findings,
+    one_line,
     range_is_subset,
     read_bytes_at,
     repo_root_from,
@@ -569,15 +572,14 @@ def verify(repo_root: Path, unit_dir: Path, ref: str, ref_label: str | None = No
             # as such rather than silently skipped or wrongly scanned.
             findings.append(f"{path}: a tracked {git_type!r} entry, not a regular file; this check could not examine it.")
             continue
-        raw = read_bytes_at(repo_root, ref, path)
+        try:
+            raw = read_bytes_at(repo_root, ref, path)
+        except GitError as exc:
+            findings.append(f"{path}: could not be read at {ref_label} ({one_line(exc)}); this check could not examine it.")
+            continue
         if raw is None:
-            # A tracked blob `list_tracked_entries_at` just reported that
-            # cannot actually be read (an ordinary git read failure, not a
-            # type mismatch -- that case is handled above). This is a
-            # surface the check could not examine, not a path to skip in
-            # silence: reporting an unscanned surface and still exiting
-            # zero has blessed what it did not examine, exactly the failure
-            # the invalid-UTF-8 case below exists to avoid.
+            # Listed a moment ago and absent now: still a surface the check
+            # did not examine, so it is reported, never skipped in silence.
             findings.append(f"{path}: could not be read at {ref_label} as a blob; this check could not examine it.")
             continue
         try:
@@ -671,4 +673,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(exit_on_git_error(main, sys.argv))

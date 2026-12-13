@@ -84,9 +84,33 @@ run_case \
   0
 
 run_case \
-  "revert: is skipped by 'ignores', not evaluated" \
-  $'revert: something' \
+  "revert: in the one form the release tooling reads passes as an ordinary Conventional Commit" \
+  $'revert: feat(skill): add a thing\n\nThis reverts commit 0123456789012345678901234567890123456789.' \
   0
+
+run_case \
+  "git's own revert subject is refused" \
+  $'Revert "feat(skill): add a thing"\n\nThis reverts commit 0123456789012345678901234567890123456789.' \
+  1 \
+  "subject"
+
+run_case \
+  "a lower-case git revert subject is refused too" \
+  $'revert "feat(skill): add a thing"' \
+  1 \
+  "subject"
+
+run_case \
+  "a Merge subject is not skipped: it fails the grammar like any free-form subject" \
+  $'Merge notes from the side branch' \
+  1 \
+  "subject"
+
+run_case \
+  "a lower-case merge subject with a colon is refused too" \
+  $'merge: notes' \
+  1 \
+  "type"
 
 # Regression guard for defaultIgnores: commitlint defaults that option to
 # true, which layers its OWN built-in ignore patterns on top of the
@@ -102,9 +126,38 @@ run_case \
   1 \
   "requires a \`BREAKING CHANGE:\` (or \`BREAKING-CHANGE:\`) footer"
 
+# The same refusal where CI applies it: `commitlint --from ... --to ...` over the
+# commits of a branch, one of which is what `git revert` wrote.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+(
+  cd "$tmp"
+  # a throwaway repository: nothing the caller configured (hooks, a list) applies to it
+  export GIT_CONFIG_COUNT=0
+  git init -q -b main
+  git config user.email t@example.invalid; git config user.name T; git config commit.gpgsign false
+  cp "$OLDPWD/.commitlintrc.js" "$OLDPWD/commit-scopes.json" .
+  echo a > a.txt; git add -A; git commit -q -m "chore(repo): start"
+  echo b > b.txt; git add -A; git commit -q -m "feat(skill): add a thing"
+  git revert --no-edit HEAD >/dev/null 2>&1
+) 
+if [ -d "$tmp/.git" ]; then
+  set +e
+  ci_output="$(cd "$tmp" && NODE_PATH="$PRIMARY_ROOT/node_modules" "$COMMITLINT_BIN" --from HEAD~2 --to HEAD 2>&1)"
+  ci_exit=$?
+  set -e
+  if [ "$ci_exit" = 1 ] && grep -qF "subject" <<<"$ci_output"; then
+    echo "✓ a commit with git's own revert subject is refused over a commit range, as CI lints it"
+  else
+    echo "✗ git's own revert subject over a commit range: expected exit 1 naming the subject, got $ci_exit" >&2
+    echo "$ci_output" | sed 's/^/    /' >&2
+    failures=$((failures + 1))
+  fi
+fi
+
 if [ "$failures" -gt 0 ]; then
   echo "✗ breaking-change-marker-consistency: $failures case(s) did not behave as required" >&2
   exit 1
 fi
 
-echo "✓ breaking-change-marker-consistency: all 6 cases behave as required"
+echo "✓ breaking-change-marker-consistency: all 11 cases behave as required"

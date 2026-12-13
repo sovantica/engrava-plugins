@@ -1,102 +1,49 @@
 #!/usr/bin/env python3
-"""Guard 1 — a release's version must be strictly greater than the last one,
-by exactly the amount the commits in range demand.
+"""The release-version guard -- the version a release declares must be the one
+the commits behind it demand, computed by the one classifier in
+`plugin_release_lib.classify_release`.
 
-## The marketplace-manifest precondition
+## The preconditions
 
 Before anything else, `verify` checks `head_ref`'s root marketplace manifest
-against `plugin_release_lib.marketplace_manifest_findings` and refuses
-outright if it is not readable, not strictly valid JSON, not an object, or
-carries no entry resolving for this unit. This runs first, unconditionally —
-because this is the guard `.githooks/pre-push` and `scripts/audit_release_tag.py`
-both call, and until this check existed neither of them (nor this script
-itself) ever validated the marketplace manifest at the release ref at all. A
-syntactically invalid marketplace manifest — or a NaN/duplicate-key-shadowed
-one — passed every release path untouched.
+against `plugin_release_lib.marketplace_manifest_findings` (readable, strictly
+valid JSON, an object, with an entry that resolves for this unit) and its
+`.mcp.json` against `plugin_release_lib.mcp_dependency_shape_findings` (the
+`engrava-mcp` dependency specifier is in the one canonical shape). Both run
+unconditionally, whatever the commits say, because a release path that read
+neither let a malformed manifest through untouched.
 
-## The canonical-shape precondition
+## What the declared version is checked against
 
-Before any of the above, `verify` checks `head_ref`'s `.mcp.json` against
-`plugin_release_lib.mcp_dependency_shape_findings` and refuses outright if
-the `engrava-mcp` dependency specifier there is not in the required
-canonical shape (see that module's docstring, narrowing 2). This runs
-first, unconditionally — not only when a value changed, not skipped for a
-marked-breaking commit or a first release — because this is the guard
-`.githooks/pre-push` and `scripts/audit_release_tag.py` both call, and
-until this check existed here neither of them ever read `.mcp.json` at
-all.
+The classifier looks at the commits of the release (`<main>..<head>`, or the
+commits since the newest release tag when no main ref is given), against the
+unit's newest release tag `<name>--vX.Y.Z`:
 
-## What invocation constitutes a release attempt
+- **No release tag yet:** the only accepted version is the fixed first
+  release, 0.1.0.
+- **The installed surface has no net change since the newest tag:** nothing is
+  due, and the declared version must still be that tag's own.
+- **Otherwise:** the declared version must be exactly the newest tag's version
+  bumped by the size the surviving commits demand (a breaking marker is minor
+  below 1.0.0 and major from it, `feat` is minor, anything else on the
+  installed surface is patch), as a canonical single step.
 
-This script is the release entry point. Running it — as the first of the
-two-command release procedure below — IS the release attempt; there is no
-state in the checkout it reads to decide whether one is under way, because
-none exists ("on a release" is not inferable from a checkout alone). The
-routine local and CI gates (`make gate`, the ordinary pull-request checks)
-never call `verify` against the live repository; they only run this guard's
-own test suite (`scripts/tests/test_release_version_guard.sh`), which is
-what proves the checker's *logic* refuses what it must without making every
-ordinary commit pass through a live release assertion.
+`<head>` may be the commit `chore(release): X.Y.Z` that records the release
+itself: the commits the release is made of end before it.
 
-## The two-command release procedure this guard is step one of
+## Where it runs
 
-    python3 scripts/check_release_version.py verify <unit-dir>
-    # exits 0 only if <unit-dir>/plugin.json's version is a valid next
-    # release for what changed since the unit's last release tag.
+`release_prepare.py` and `check_release_pull_request.py` both call `verify`,
+and the pull-request workflow runs the latter. This script is also runnable
+on its own:
 
-    claude plugin tag <unit-dir>            # writes the name-shaped tag
-    git tag <unit-dir>/vX.Y.Z <that commit>  # writes the path-shaped tag
-    git push origin <name>--vX.Y.Z <unit-dir>/vX.Y.Z
+    python3 scripts/check_release_version.py verify plugins/engrava [--head-ref HEAD] [--main-ref refs/remotes/origin/main]
+        [--branch-version X.Y.Z]
 
-Neither tag is cut by this script, and cutting one is out of this
-workstream's scope entirely — this only documents the procedure the guard
-gates.
+With `--branch-version` (the pre-push hook passes the version a staging
+branch's destination ref names), the declared version must also be that one.
 
-## The unit and its surface
-
-The unit is the directory passed as `<unit-dir>` (e.g. `plugins/engrava`),
-named relative to the repository root. Its surface — the commits attributed
-to it for both ordering and magnitude — is that directory plus its own entry
-in the root marketplace manifest, plus any marketplace field outside the
-`plugins` array (shared state belongs to every unit). See
-`plugin_release_lib.unit_surface_commits` for the exact rule and why a
-directory-only filter has a hole.
-
-## The examined range
-
-`<unit>'s last release tag>..HEAD` by default (`--head-ref` overrides HEAD,
-for testing). The tag is resolved via `plugin_release_lib.resolve_baseline`,
-which enforces the pairing rule this repository's version scheme requires: a
-release cuts two tags at the same commit -- a path-shaped one this
-repository's guards read, and a name-shaped one the host's own dependency
-resolver reads -- and this guard refuses to treat an unpaired or divergent
-pair as a valid baseline at all, rather than silently picking one.
-
-## CI wiring, and what actually enforces this guard
-
-`.github/workflows/release-version-guard.yml` runs this guard's *test suite*
-on every pull request (proving the logic), and offers its *live* check via
-`workflow_dispatch` with a `unit` input — an explicit, external signal that
-a release is being attempted, runnable by whoever is about to cut one. See
-that workflow file for why a `pull_request`-triggered live check cannot
-distinguish "this PR is cutting a release" from "this PR happens to touch
-the version field" without the same external signal, and why forcing that
-distinction into the script itself is what makes case 10's "must not fire on
-an ordinary development checkout" and case 2's "explicitly attempting a
-same-version release is refused" both true without contradiction.
-
-That `workflow_dispatch` job is a courtesy, not the enforcement point: this
-repository does not perform releases from CI (see its own header comment),
-so nothing requires anyone to run it before pushing a release tag. The
-actual enforcement is `.githooks/pre-push` — wired by `make install`,
-verified live by `scripts/check_hooks_active.sh` — which re-runs `verify`
-against the exact commit a release tag names at the moment `git push` would
-publish it, the point a skipped step here stops being private and starts
-being shipped. `resolve_baseline` (in `plugin_release_lib.py`) excludes any
-tag pointing at the commit under test from baseline resolution specifically
-so this same script can be invoked AFTER both of a release's own tags
-already exist locally — the state pre-push runs in — without comparing the
-release against itself.
+Exit 0 only if the declared version is the one due.
 """
 
 from __future__ import annotations
@@ -106,33 +53,20 @@ import sys
 from pathlib import Path
 
 from plugin_release_lib import (
+    FIRST_RELEASE_VERSION,
     PLUGIN_MANIFEST_REL,
-    BaselineError,
-    BaselineNone,
-    BaselineOk,
-    GitError,
-    ReleaseLevel,
     Semver,
-    BumpShape,
-    bump_shape,
-    commits_in_range,
+    classify_release,
+    exit_on_git_error,
+    identity_findings,
     marketplace_manifest_findings,
     mcp_dependency_shape_findings,
     read_manifest_at,
     repo_root_from,
-    required_level_for_range,
-    resolve_baseline,
+    refuse_unless_remote_state,
+    resolve_main_ref,
     unit_relative_path,
-    unit_surface_commits,
 )
-
-FIRST_RELEASE_VERSION = Semver(0, 1, 0)
-
-_SHAPE_TO_LEVEL = {
-    BumpShape.PATCH: ReleaseLevel.PATCH,
-    BumpShape.MINOR: ReleaseLevel.MINOR,
-    BumpShape.MAJOR: ReleaseLevel.MAJOR,
-}
 
 
 def _read_plugin_manifest(repo_root: Path, ref: str, unit_rel: str) -> dict:
@@ -151,7 +85,7 @@ def _read_plugin_manifest(repo_root: Path, ref: str, unit_rel: str) -> dict:
         raise SystemExit(f"release-version guard: REFUSED — {result.error}")
     if not isinstance(result.value, dict):
         kind = (
-            "absent or unreadable"
+            "absent"
             if result.value is None
             else f"a {type(result.value).__name__}, not an object"
         )
@@ -186,18 +120,11 @@ def _read_plugin_name(repo_root: Path, ref: str, unit_rel: str) -> str:
     return str(manifest["name"])
 
 
-def verify(repo_root: Path, unit_dir: Path, head_ref: str) -> int:
+def verify(
+    repo_root: Path, unit_dir: Path, head_ref: str, main_ref: str | None = None, branch_version: str | None = None
+) -> int:
     unit_rel = unit_relative_path(repo_root, unit_dir)
 
-    # Precondition, checked before anything else, including the .mcp.json
-    # shape check below: the root marketplace manifest must be readable,
-    # strictly valid JSON, an object, and carry an entry that resolves for
-    # this unit -- AT head_ref. Neither release path ever checked this
-    # before: the pre-push hook and the post-push audit both call only this
-    # function, and this function never read the marketplace manifest at
-    # all until now. A syntactically invalid marketplace manifest -- or one
-    # simply missing this unit's own entry -- passed both untouched. See
-    # plugin_release_lib.marketplace_manifest_findings.
     marketplace_findings = marketplace_manifest_findings(repo_root, head_ref, unit_rel)
     if marketplace_findings:
         print(
@@ -209,13 +136,6 @@ def verify(repo_root: Path, unit_dir: Path, head_ref: str) -> int:
             print(f"  - {finding}", file=sys.stderr)
         return 1
 
-    # Precondition, checked before anything else: `.mcp.json`'s dependency
-    # specifier must be in the required canonical shape at head_ref, full
-    # stop -- not conditioned on a marker, a first release, or a baseline
-    # resolving at all. This is what makes the pre-push hook and the
-    # post-push audit (both of which call only THIS guard) refuse a
-    # malformed specifier too, since neither previously read `.mcp.json` in
-    # any form. See plugin_release_lib.mcp_dependency_shape_findings.
     shape_findings = mcp_dependency_shape_findings(repo_root, head_ref, unit_rel)
     if shape_findings:
         print(
@@ -227,23 +147,37 @@ def verify(repo_root: Path, unit_dir: Path, head_ref: str) -> int:
             print(f"  - {finding}", file=sys.stderr)
         return 1
 
-    # Validates the manifest at head declares a name at all -- a clearer,
-    # earlier error than the one `resolve_baseline` would eventually produce
-    # by treating a missing name as just another unreadable historical name.
+    # A clearer, earlier error than the baseline search would produce by
+    # treating a missing name as just another unreadable historical name.
     _read_plugin_name(repo_root, head_ref, unit_rel)
     head_version = _read_plugin_version(repo_root, head_ref, unit_rel)
 
-    # `resolve_baseline` requires the plugin's name at the resolved baseline
-    # commit to match its name at head_ref exactly, and refuses (naming the
-    # rename) if it does not -- a plugin is never renamed under this guard.
-    # See plugin_release_lib's module docstring, narrowing 1.
-    baseline = resolve_baseline(repo_root, unit_rel, head_ref)
-
-    if isinstance(baseline, BaselineError):
-        print(f"release-version guard: REFUSED — malformed release tag pairing.\n  {baseline.message}", file=sys.stderr)
+    # The staging branch the push goes to names a version; it must be the one
+    # the pushed head declares (and so, below, the one the commits compute).
+    if branch_version is not None and branch_version != str(head_version):
+        print(
+            f"release-version guard: REFUSED — the destination branch names {branch_version!r}, but {unit_rel}'s "
+            f"plugin.json at {head_ref} declares {head_version}. Push to release/engrava-v{head_version}, or prepare "
+            "the branch again.",
+            file=sys.stderr,
+        )
         return 1
 
-    if isinstance(baseline, BaselineNone):
+    identity = identity_findings(repo_root, head_ref, unit_rel)
+    if identity:
+        print("release-version guard: REFUSED -- the release identity is not engrava:", file=sys.stderr)
+        for finding in identity:
+            print(f"  - {finding}", file=sys.stderr)
+        return 1
+
+    classification = classify_release(repo_root, unit_rel, head_ref, main_ref)
+    if classification.problems:
+        print("release-version guard: REFUSED — the release cannot be classified:", file=sys.stderr)
+        for problem in classification.problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
+
+    if classification.outcome == "first-release":
         if head_version == FIRST_RELEASE_VERSION:
             print(
                 f"release-version guard: OK — {unit_rel} has no release tag yet; "
@@ -258,50 +192,49 @@ def verify(repo_root: Path, unit_dir: Path, head_ref: str) -> int:
         )
         return 1
 
-    assert isinstance(baseline, BaselineOk)
+    baseline = classification.baseline
+    assert baseline is not None
+
+    if classification.outcome == "none":
+        if head_version == baseline.version:
+            print(
+                f"release-version guard: OK — the installed surface of {unit_rel} has no net "
+                f"change since {baseline.tag}; no release is due and {head_version} stands."
+            )
+            return 0
+        print(
+            f"release-version guard: REFUSED — the installed surface of {unit_rel} has no net "
+            f"change since {baseline.tag}, so no release is due, yet plugin.json declares "
+            f"{head_version} (the last release is {baseline.version}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    expected = classification.expected
+    assert expected is not None
 
     if head_version <= baseline.version:
         print(
             f"release-version guard: REFUSED — {unit_rel}'s declared version {head_version} is "
-            f"not strictly greater than its last release, {baseline.version} "
-            f"({baseline.path_tag}).",
+            f"not strictly greater than its last release, {baseline.version} ({baseline.tag}); "
+            f"the commits in range require {classification.level.name}, {expected}.",
             file=sys.stderr,
         )
         return 1
 
-    try:
-        commits = commits_in_range(repo_root, f"{baseline.commit}..{head_ref}")
-    except GitError as exc:
-        print(f"release-version guard: could not read the commit range: {exc}", file=sys.stderr)
-        return 1
-
-    surface = unit_surface_commits(repo_root, commits, unit_rel)
-    required = required_level_for_range(surface, baseline.version.major)
-
-    shape = bump_shape(baseline.version, head_version)
-    actual = _SHAPE_TO_LEVEL.get(shape)
-
-    if actual is None:
+    if head_version != expected:
         print(
-            f"release-version guard: REFUSED — {baseline.version} -> {head_version} is not a "
-            "canonical single-step bump (a MAJOR bump resets minor and patch to zero, a MINOR "
-            f"bump resets patch to zero). The commits in range require {required.name}.",
-            file=sys.stderr,
-        )
-        return 1
-
-    if actual != required:
-        print(
-            f"release-version guard: REFUSED — {baseline.version} -> {head_version} is a "
-            f"{actual.name} bump, but the commits in range ({len(surface)} in {unit_rel}'s "
-            f"surface) require {required.name}.",
+            f"release-version guard: REFUSED — {baseline.version} -> {head_version}, but the "
+            f"{len(classification.survivors)} commit(s) in {unit_rel}'s surface that survive "
+            f"revert cancellation require a {classification.level.name} bump, which is "
+            f"{expected}.",
             file=sys.stderr,
         )
         return 1
 
     print(
         f"release-version guard: OK — {baseline.version} -> {head_version} is the "
-        f"{actual.name} bump the commits in range require."
+        f"{classification.level.name} bump the commits in range require."
     )
     return 0
 
@@ -310,7 +243,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    verify_parser = subparsers.add_parser("verify", help="Verify a release attempt for one unit.")
+    verify_parser = subparsers.add_parser("verify", help="Verify a release candidate for one unit.")
     verify_parser.add_argument("unit_dir", type=Path, help="Path to the unit's directory.")
     verify_parser.add_argument(
         "--repo-root", type=Path, default=None, help="Repository root (default: discovered from cwd)."
@@ -318,17 +251,36 @@ def main(argv: list[str]) -> int:
     verify_parser.add_argument(
         "--head-ref", default="HEAD", help="The ref to check as the candidate release (default: HEAD)."
     )
+    verify_parser.add_argument(
+        "--main-ref",
+        default=None,
+        help="Examine the commits since this ref. Without it, the commits since the newest release tag.",
+    )
+    verify_parser.add_argument(
+        "--branch-version",
+        default=None,
+        help="The version the destination staging branch names (release/engrava-vX.Y.Z); refused unless it is the declared one.",
+    )
+    verify_parser.add_argument(
+        "--default-main-ref",
+        action="store_true",
+        help="Use refs/remotes/origin/main, or refs/heads/main when that does not exist, as --main-ref.",
+    )
 
     args = parser.parse_args(argv[1:])
 
     repo_root = args.repo_root.resolve() if args.repo_root else repo_root_from(Path.cwd())
 
     if args.command == "verify":
-        return verify(repo_root, args.unit_dir, args.head_ref)
+        stale = refuse_unless_remote_state(repo_root, "release-version guard")
+        if stale is not None:
+            return stale
+        main_ref = resolve_main_ref(repo_root, args.main_ref) if (args.main_ref or args.default_main_ref) else None
+        return verify(repo_root, args.unit_dir, args.head_ref, main_ref, args.branch_version)
 
     parser.error(f"unknown command {args.command!r}")
     return 2
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(exit_on_git_error(main, sys.argv))

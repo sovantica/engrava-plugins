@@ -12,6 +12,8 @@ Run via `make gate` or directly:
 
 from __future__ import annotations
 
+import isolate  # noqa: F401  (first: the caller's git configuration must not leak into a test)
+
 import json
 import subprocess
 import sys
@@ -78,7 +80,6 @@ def base_repo(root: Path) -> tuple[Path, str]:
     sh(repo, "git", "add", "-A")
     sh(repo, "git", "commit", "-q", "-m", "chore: scaffold")
     base = sh(repo, "git", "rev-parse", "HEAD").stdout.strip()
-    sh(repo, "git", "tag", f"{UNIT}/v0.1.0", base)
     sh(repo, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
     return repo, base
 
@@ -550,7 +551,6 @@ def case_narrowed_upper_bound_only_refused() -> None:
         write_json(mcp_path(repo), mcp)
         commit(repo, "chore(mcp): declare a wider upper bound")
         base = sh(repo, "git", "rev-parse", "HEAD").stdout.strip()
-        sh(repo, "git", "tag", "-f", f"{UNIT}/v0.1.0", base)
         sh(repo, "git", "tag", "-af", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
 
         mcp["mcpServers"]["engrava"]["args"] = ["--from", "engrava-mcp>=0.6,<0.7", "engrava-mcp"]
@@ -740,7 +740,6 @@ def case_precondition_fires_when_unchanged_on_both_sides() -> None:
         sh(repo, "git", "add", "-A")
         sh(repo, "git", "commit", "-q", "-m", "chore: scaffold with a malformed dependency specifier")
         base = sh(repo, "git", "rev-parse", "HEAD").stdout.strip()
-        sh(repo, "git", "tag", f"{UNIT}/v0.1.0", base)
         sh(repo, "git", "tag", "-a", f"{NAME}--v0.1.0", "-m", f"{NAME}--v0.1.0", base)
 
         (repo / "README.md").write_text("an unrelated follow-up; the malformed specifier is untouched\n")
@@ -964,6 +963,49 @@ def case_breaking_marker_exempts_the_whole_range() -> None:
         )
 
 
+def case_rename_check_that_cannot_run() -> None:
+    """The component rename check never reads a git failure as "no renames":
+    called on a ref git cannot read it raises, and when its own diff fails in
+    the guard, the guard refuses instead of passing."""
+    import os
+    import shutil
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import check_bump_state as cbs
+    from plugin_release_lib import GitError
+
+    with tempfile.TemporaryDirectory() as tmp:
+        repo, base = base_repo(Path(tmp))
+        try:
+            got, raised = cbs._component_renames(repo, "refs/heads/nope", "HEAD", UNIT), ""
+        except GitError as exc:
+            got, raised = None, str(exc)
+        ok = "could not compare" in raised
+        print(("✓ " if ok else "✗ ") + "the rename check on a ref git cannot read raises, never returns an empty set")
+        if not ok:
+            global FAILURES
+            FAILURES += 1
+            print(f"    returned {got!r}")
+
+        # a pure rename, with the rename diff itself failing: refused, never passed
+        sh(repo, "git", "mv", f"{UNIT}/skills/memory", f"{UNIT}/skills/remembering")
+        (repo / UNIT / "skills" / "memory").mkdir()
+        (repo / UNIT / "skills" / "memory" / "SKILL.md").write_text("---\nname: memory\n---\ncontent\n")
+        commit(repo, "fix(skill): copy the memory skill under a second name")
+        stub = Path(tmp) / "bin"
+        stub.mkdir()
+        real_git = shutil.which("git")
+        (stub / "git").write_text(
+            f'#!/bin/sh\nfor a in "$@"; do [ "$a" = "-M100%" ] && {{ echo "fatal: simulated failure" >&2; exit 128; }}; done\nexec {real_git} "$@"\n'
+        )
+        (stub / "git").chmod(0o755)
+        result = subprocess.run(
+            [sys.executable, str(GUARD), "verify", UNIT, "--repo-root", str(repo), "--head-ref", "HEAD"],
+            capture_output=True, text=True, env={**os.environ, "PATH": f"{stub}:{os.environ['PATH']}"},
+        )
+        out = result.stdout + result.stderr
+        expect("the guard whose rename diff fails refuses with a message, and does not pass", result.returncode, out, 1, "component rename check could not compare")
+
+
 def main() -> int:
     case_arm1_store_location()
     case_arm2_narrowed_range()
@@ -975,6 +1017,7 @@ def main() -> int:
     case_arm8_removed_component()
     case_arm8_removed_definition_file_directory_survives()
     case_arm9_renamed_component()
+    case_rename_check_that_cannot_run()
     case_arm10_server_command()
     case_arm11_server_arguments()
     case_arm11_excludes_only_the_dependency_specifier()

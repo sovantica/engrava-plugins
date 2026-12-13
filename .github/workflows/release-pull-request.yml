@@ -1,0 +1,140 @@
+# The required checks for a pull request into main.
+#
+# `main` is what users install, so it takes releases only, plus the changes of
+# the no-release lane that leave the installed surface untouched. Which check
+# applies follows from the head branch:
+#
+#   release/engrava-vX.Y.Z   the release check (scripts/check_release_pull_request.py)
+#   anything else            the no-release check (scripts/check_no_release_pull_request.py)
+#
+# Both run on the pull request's own head, which must be up to date with main, so
+# the tree they passed is the tree that lands. The checkout is the event's head
+# SHA, never the mutable ref, and the job fails if the two differ. A release
+# comes from a staging branch of this repository only: a fork branch named like
+# one is refused before anything is checked out. The job that does not apply is
+# skipped, which a required check counts as passing. The host validator runs from
+# a pinned Claude Code version. The no-release lane is open only while the
+# repository variable ENGRAVA_PLUGINS_NO_RELEASE_LANE_OPEN is `true`; unset means
+# closed. Its name carries this repository's name, so no variable meant for
+# another repository can stand in for it. The variable is set on the repository
+# itself, `false` from before the first release pull request and `true` once the
+# first release has been installed and checked, so that an organization variable
+# of the same name, which the vars context would otherwise supply, never decides
+# it. Both
+# checks also read the pull request's title and body (through env, never pasted
+# into the script) and refuse an instruction that makes GitHub skip workflows,
+# there or in any commit message, because the squash commit would carry it.
+
+name: Release pull request checks
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize]
+
+permissions:
+  contents: read
+
+env:
+  CLAUDE_CODE_VERSION: "2.1.309"
+  # Every checkout here fetches the whole history with every tag, so the local
+  # tags decide whether a release tag exists and origin is not asked.
+  PLUGIN_RELEASE_TAGS_COMPLETE: "1"
+
+jobs:
+  release-check:
+    name: Release check
+    if: startsWith(github.head_ref, 'release/engrava-v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Refuse a release from a fork
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            echo "::error::The head repository is $HEAD_REPO, not $BASE_REPO. A release comes from a staging branch of this repository, never from a fork."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Confirm the checkout is the event's head
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            echo "::error::The checkout is not the head the event names."
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Install the pinned Claude Code
+        run: |
+          npm install --prefix "$RUNNER_TEMP/claude-code" --no-audit --no-fund \
+            "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          echo "$RUNNER_TEMP/claude-code/node_modules/.bin" >> "$GITHUB_PATH"
+          reported="$("$RUNNER_TEMP/claude-code/node_modules/.bin/claude" --version)"
+          echo "claude --version reports: $reported"
+          if [ "${reported%% *}" != "$CLAUDE_CODE_VERSION" ]; then
+            echo "::error::Expected Claude Code $CLAUDE_CODE_VERSION, but claude --version reports: $reported"
+            exit 1
+          fi
+      - name: Run the release check
+        env:
+          HEAD_BRANCH: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 scripts/check_release_pull_request.py \
+            --main-ref refs/remotes/origin/main --head-branch "$HEAD_BRANCH" \
+            --head-repo "$HEAD_REPO" --base-repo "$BASE_REPO" --host-validator require \
+            --pr-title="$PR_TITLE" --pr-body="$PR_BODY"
+
+  no-release-check:
+    name: No-release check
+    if: "!startsWith(github.head_ref, 'release/engrava-v')"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: Confirm the checkout is the event's head
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            echo "::error::The checkout is not the head the event names."
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run the no-release check
+        env:
+          HEAD_BRANCH: ${{ github.head_ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+          LANE_OPEN: ${{ vars.ENGRAVA_PLUGINS_NO_RELEASE_LANE_OPEN }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          state=closed
+          if [ "$LANE_OPEN" = "true" ]; then
+            state=open
+          fi
+          python3 scripts/check_no_release_pull_request.py --main-ref refs/remotes/origin/main --head-branch "$HEAD_BRANCH" \
+            --head-repo "$HEAD_REPO" --base-repo "$BASE_REPO" --lane-state "$state" \
+            --pr-title="$PR_TITLE" --pr-body="$PR_BODY"

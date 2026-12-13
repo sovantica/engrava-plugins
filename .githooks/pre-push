@@ -1,355 +1,229 @@
 #!/usr/bin/env bash
-# .githooks/pre-push — refuse to push a release tag the release-version
-# guard (scripts/check_release_version.py) has not verified, and refuse a
-# release tag that is malformed in a way that guard does not itself check.
+# .githooks/pre-push -- the refusals made before anything leaves the machine.
 #
-# The documented release procedure (see check_release_version.py's module
-# docstring) is three commands: `verify`, then `claude plugin tag` (writes
-# the name-shaped tag), then `git tag` + `git push` (writes and publishes the
-# path-shaped one, together with the name-shaped one). Nothing but a
-# contributor's own memory made the FIRST command mandatory before the
-# third — this hook is what actually couples them: it re-runs the same
-# guard, against the exact commit a release tag names, at the one moment a
-# release becomes real to anyone but the person cutting it (a local tag
-# that is never pushed enforces nothing on anybody).
+# 1. A release tag (`<name>--vX.Y.Z`) is never pushed from a clone. A release
+#    tag is an install coordinate, and the release workflow is the only thing
+#    that creates one, on the commit of a merged release pull request. Every
+#    push that carries one, creating, moving or deleting it, is refused.
 #
-# This does not cut, move, or push any tag itself — it only inspects what is
-# already about to be pushed and can refuse the push. Cutting a release tag
-# stays out of every workstream's scope, including this hook's.
+# 2. A push whose refs or commits carry a private name is refused. Every commit
+#    that reaches the remote stays readable there for good, even after its
+#    branch is deleted, because a pull request keeps its commits. So every
+#    record of the push is scanned: the destination ref name, the message and
+#    tagger of an annotated tag, and every commit: its message, its author and
+#    committer, every path it adds or changes and the full content of every file
+#    it adds or changes, against a list held outside this repository. A ref that
+#    points at a blob or a tree is refused. The list's path is a local git setting that no tracked file
+#    sets:
 #
-# Why a hook here rather than CI owning the release: CI in this repository
-# does not perform releases (see release-version-guard.yml's own header) —
-# a release is a human running these commands from a real checkout, and this
-# repository's own convention (CLAUDE.md: "no release automation") does not
-# make GitHub Actions the release operator. A `workflow_dispatch` job can
-# only ever be a courtesy re-check that someone remembers to run; THIS hook
-# is what makes forgetting impossible for anyone with hooks installed (see
-# CONTRIBUTING.md and `make install`), by gating the actual git operation
-# that publishes a release tag rather than a step nothing enforces running.
+#        git config privatenames.file /path/to/the/list
 #
-# `resolve_baseline` (in plugin_release_lib.py) excludes any tag pointing at
-# the exact commit under test from baseline resolution, specifically so this
-# hook can call the SAME guard AFTER both of a release's own tags already
-# exist locally (which is the state at push time) without the guard
-# comparing the release against itself.
+#    Each clone records whether it is a maintainer's, in the git setting
+#    `privatenames.maintainer` (a git boolean), in its OWN configuration: a
+#    value from the global or system file is not this clone's record. A clone
+#    that has recorded nothing refuses every push and says how to record it. A
+#    maintainer's clone (true) with no list set refuses the push; a
+#    contributor's clone (false) skips the content scan and says so. A list
+#    that is set but unreadable, empty, invalid or not UTF-8 refuses the push: a
+#    scan that cannot run must not read as a scan that passed. The scan also
+#    refuses a commit message that would make GitHub skip workflows.
 #
-# Both inline Python helpers below (`resolve_unit_for_name_tag`,
-# `read_manifest_for_unit`) read a unit's plugin.json via
-# `plugin_release_lib.read_json_at` -- the same strict decoder
-# (`strict_json_decode`) every other manifest read on this repository's
-# release path goes through -- rather than a bare `json.loads` of their own.
-# Before that, a plugin.json carrying a duplicate `name`/`version` key (the
-# invalid one first, shadowed by a later, valid-looking duplicate under
-# plain `json.loads`'s last-name-wins semantics) or a NaN/Infinity constant
-# parsed clean here and reached this hook's own name/version checks with the
-# WRONG, shadowed value.
+# 3. A push of a branch is checked as the pull request it is for. A staging
+#    branch (`release/engrava-vX.Y.Z`) runs the release-version guard on the
+#    pushed commit, which also requires this clone's main and release tags to
+#    be origin's, and the version the destination branch names to be the one
+#    the pushed commit declares. Any other branch is a push for the no-release lane, since
+#    work branches otherwise stay local, so it runs the no-release check on the
+#    pushed commit, with the lane state read from the repository variable
+#    through gh, as `make check NO_RELEASE_LANE=1` does. A contributor's clone
+#    (privatenames.maintainer false) skips the no-release check, as it skips
+#    the content scan: its pushes go to its own fork, and its work reaches main
+#    only through a maintainer's local squash, which runs every check. A
+#    branch deletion pushes nothing and is not checked.
 #
-# Four things this hook checks that the release-version guard itself does
-# not:
+# 4. A push to any remote but `origin`, or to a URL other than origin's fetch
+#    URL (as `git ls-remote --get-url origin` gives it), is refused: every
+#    local check reads origin's main, release tags and lane variable through
+#    that URL. A `pushurl` that differs from it refuses every push.
 #
-#   1. A release-shaped tag whose unit cannot be resolved is REFUSED, not
-#      skipped. A skip here is indistinguishable from "not a release tag at
-#      all" to whoever reads this hook's output, and lets an unverifiable
-#      release-shaped tag reach the remote untouched.
-#   2. The tag's OWN version (encoded in its name) must equal the unit's
-#      plugin.json version AT THE COMMIT THE TAG NAMES. The release-version
-#      guard only ever reads plugin.json; it has no idea what a human typed
-#      as the tag name, so a `v9.9.9` tag on a commit whose manifest says
-#      `0.1.1` passes the guard's own check and would otherwise reach the
-#      remote unchallenged.
-#   3. A release's OTHER tag (path-shaped for a name-shaped push, or vice
-#      versa) must be part of THIS SAME PUSH, at the SAME commit. All refs
-#      this invocation is about to push are read from stdin before any of
-#      them is checked, specifically so this can tell "the counterpart is
-#      part of this push" apart from "the counterpart merely exists
-#      somewhere in this repository's tag history" — pushing only one half
-#      of a locally-valid pair must not succeed just because the OTHER half
-#      happens to sit, unpushed, in the same local checkout.
-#   4. The host's OWN `claude plugin validate --strict`, materialized at the
-#      commit under test (see `plugin_release_lib.host_validator_findings`),
-#      run against the marketplace root and the unit -- MANDATORY here,
-#      unlike in `scripts/audit_release_tag.py` (which runs it only when the
-#      CLI happens to be installed in CI, and says so loudly otherwise; see
-#      that script's own header). This is the release-time enforcement
-#      point, so "the CLI is not on this machine" is refused outright, not
-#      skipped: cutting a release nobody can validate against the host's own
-#      schema is exactly the case this check exists to catch, not an
-#      acceptable degradation. A manifest can be syntactically valid JSON,
-#      pass every check above, and still be a shape the host itself refuses
-#      to load (a non-string `description`, a non-object `author`, a
-#      missing marketplace `name`, a scalar or duplicate `plugins` entry,
-#      and more) -- none of which is this hook's OWN scheme to validate; the
-#      host owns that schema, so this defers to the host's own verdict
-#      rather than re-implementing it. This COMPLEMENTS checks 1-3 and the
-#      release-version guard below, it does not replace any of them: the
-#      host validator has no idea what this repository's version scheme is,
-#      whether two tags are correctly paired, or what shape this
-#      repository's own `engrava-mcp` dependency specifier must take. Run
-#      only once checks 1-3 and the guard below already pass, for the same
-#      reason `scripts/audit_release_tag.py` nests it the same way: there is
-#      no reason to hand the host validator a manifest this repository's own
-#      checks already rejected (a duplicate JSON key, an excessively nested
-#      document, and similar), and no reason to demand it succeed on a
-#      release already being refused for an unrelated reason.
+# `make install` copies this hook, with the scripts it runs, into the clone's
+# git directory (`<git-common-dir>/engrava-hooks.d/<commit>.<random>`) and points core.hooksPath
+# there, so no checkout can replace or remove them. The scanner and the guards
+# run from that copy, in `scripts` beside this file; a copy that lacks one
+# refuses the push. The no-release check alone runs from the pushed tree's own
+# copy, in a temporary worktree of the pushed commit.
 set -euo pipefail
 
-GIT_COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir)"
-PRIMARY_ROOT="$(dirname "$GIT_COMMON_DIR")"
-GUARD="$PRIMARY_ROOT/scripts/check_release_version.py"
+# Every git call below, and of the scripts it runs, reads the real objects; no
+# compiled copy of a script is left beside the installed scripts.
+export GIT_NO_REPLACE_OBJECTS=1
+export PYTHONDONTWRITEBYTECODE=1
+
+HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPTS="$HOOK_DIR/scripts"
+for needed in scan_private_names.py plugin_release_lib.py check_release_version.py; do
+  if [ ! -f "$SCRIPTS/$needed" ]; then
+    echo "pre-push: REFUSED -- $SCRIPTS/$needed is missing, so this push cannot be checked. Run 'make install' from the primary checkout, which installs the hooks with the scripts they run." >&2
+    exit 1
+  fi
+done
+REMOTE_NAME="${1:-origin}"
+PUSH_URL="${2:-}"
 
 ZERO_SHA="0000000000000000000000000000000000000000"
 status=0
 
-# Map a name-shaped tag's <name> back to the unit directory whose
-# plugin.json declares it, AT THE COMMIT BEING PUSHED. A path-shaped tag
-# already names its unit directly and needs none of this.
-#
-# `git ls-tree` does NOT glob-match a pathspec the way `git log`/`git diff`
-# do (it has no wildcard pathspec magic at all -- confirmed against this
-# repository's own layout, where a pattern like "*/.claude-plugin/plugin.json"
-# matches nothing even though "plugins/engrava/.claude-plugin/plugin.json"
-# is tracked, because ls-tree's path filtering is prefix matching, not
-# fnmatch). This lists the WHOLE tree with no path filter and does the
-# "ends with .../.claude-plugin/plugin.json" match in Python instead, which
-# works at any nesting depth.
-resolve_unit_for_name_tag() {
-  local commit="$1" name="$2"
-  python3 - "$PRIMARY_ROOT" "$commit" "$name" <<'PYEOF'
-import subprocess
+# Every local check reads `origin` through its fetch URL: its main, its release
+# tags, its lane variable. A push anywhere else would be judged against another
+# repository's state, so only a push to `origin`, by name and to exactly the URL
+# `git ls-remote origin` reads, leaves this clone. A `pushurl` naming another URL
+# refuses every push until it is removed.
+if [ "$REMOTE_NAME" != "origin" ]; then
+  echo "pre-push: REFUSED -- this push goes to a remote other than origin. Every local check reads origin, so only a push to origin is judged; push there, or rename the remote you mean to origin." >&2
+  exit 1
+fi
+if ! ORIGIN_URL="$(git ls-remote --get-url origin 2>/dev/null)" || [ -z "$ORIGIN_URL" ]; then
+  echo "pre-push: REFUSED -- the URL of origin cannot be read, so whether this push goes where the checks read cannot be told." >&2
+  exit 1
+fi
+if [ "$PUSH_URL" != "$ORIGIN_URL" ]; then
+  echo "pre-push: REFUSED -- this push goes to a URL other than the one every local check reads (origin's fetch URL, as git ls-remote --get-url origin gives it). If origin has a pushurl that differs, remove it (git config --unset remote.origin.pushurl)." >&2
+  exit 1
+fi
+
+# Both settings are read through the scanner, which tells an unset setting from
+# one git cannot read. `privatenames.maintainer` is a git boolean: every spelling
+# git accepts as true (true, yes, on, 1, in any case) marks a maintainer's clone,
+# and a value git refuses as a boolean refuses the push.
+if ! LIST="$(python3 "$SCRIPTS/scan_private_names.py" list-path)"; then
+  echo "pre-push: REFUSED -- privatenames.file cannot be read from the git configuration, so the push cannot be scanned." >&2
+  exit 1
+fi
+if ! MAINTAINER="$(python3 "$SCRIPTS/scan_private_names.py" maintainer)"; then
+  echo "pre-push: REFUSED -- privatenames.maintainer is set to a value git does not accept as a boolean. Set it to true or false." >&2
+  exit 1
+fi
+if [ "$MAINTAINER" != "true" ] && [ "$MAINTAINER" != "false" ]; then
+  echo "pre-push: REFUSED -- this clone has not recorded whether it is a maintainer's, so no push leaves it. A value" >&2
+  echo "  in your global or system git configuration does not count; record it once, in this clone (no --global):" >&2
+  echo "    git config privatenames.maintainer true     # a maintainer's clone; also set privatenames.file to the list" >&2
+  echo "    git config privatenames.maintainer false    # a contributor's clone; the content scan is skipped" >&2
+  exit 1
+fi
+
+RELEASE_BRANCH_RE='^release/engrava-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+MAIN_REF="refs/remotes/origin/main"
+
+# The checks of a branch push, run on the pushed commit. A staging branch: the
+# release-version guard (which also requires main and the release tags to be
+# origin's). Any other branch: the no-release check, in a temporary worktree of
+# the pushed commit, with the lane read through gh; a contributor's clone skips it.
+check_branch() {
+  local branch="$1" sha="$2"
+  if [[ "$branch" =~ $RELEASE_BRANCH_RE ]]; then
+    echo "pre-push: a staging branch: the release-version guard runs on the pushed commit" >&2
+    python3 "$SCRIPTS/check_release_version.py" verify plugins/engrava --head-ref "$sha" --main-ref "$MAIN_REF" \
+      --branch-version "${branch#release/engrava-v}"
+    return
+  fi
+  if [ "$MAINTAINER" = "false" ]; then
+    echo "pre-push: a contributor's clone (privatenames.maintainer is false): the no-release check is skipped; its work reaches main only through a maintainer's local squash, which runs every check" >&2
+    return 0
+  fi
+  echo "pre-push: a branch for the no-release lane: the no-release check runs on the pushed commit" >&2
+  local scratch rc=0
+  scratch="$(mktemp -d)"
+  if ! git worktree add -q --detach "$scratch/tree" "$sha" >/dev/null 2>&1; then
+    echo "pre-push: REFUSED -- a worktree of $sha could not be made, so the no-release check cannot run." >&2
+    rm -rf "$scratch"
+    return 1
+  fi
+  # The pushed tree's own copy of the check, so every check it runs (the
+  # hygiene check reads the tree its script sits in) inspects the pushed tree.
+  if [ -f "$scratch/tree/scripts/check_no_release_pull_request.py" ]; then
+    python3 "$scratch/tree/scripts/check_no_release_pull_request.py" --repo-root "$scratch/tree" --main-ref "$MAIN_REF" \
+      --head-branch "$branch" --lane-state from-gh || rc=$?
+  else
+    echo "pre-push: REFUSED -- the pushed commit holds no scripts/check_no_release_pull_request.py, so the no-release check cannot run on it." >&2
+    rc=1
+  fi
+  if ! git worktree remove --force "$scratch/tree" >/dev/null 2>&1; then
+    echo "pre-push: REFUSED -- the temporary worktree of the no-release check could not be removed (git worktree remove failed); run git worktree prune and push again." >&2
+    rc=1
+  fi
+  rm -rf "$scratch"
+  return "$rc"
+}
+
+# Prints `release` or `ordinary`. Anything else, or a helper that fails to run at
+# all, is not an answer: the caller refuses the push. Nothing fails open.
+tag_kind() {
+  python3 - "$SCRIPTS" "$1" <<'PYEOF'
 import sys
-from pathlib import Path
-
-repo_root, commit, name = sys.argv[1], sys.argv[2], sys.argv[3]
-
-# Routes the manifest read through `plugin_release_lib.read_json_at` -- the
-# SAME strict decoder (`strict_json_decode`) every other manifest read on
-# this repository's release path uses -- rather than this hook's own plain
-# `json.loads`, which used to accept a duplicate `name` key (last-name-wins)
-# or a NaN/Infinity constant silently.
-sys.path.insert(0, str(Path(repo_root) / "scripts"))
-from plugin_release_lib import read_json_at  # noqa: E402
-
-listing = subprocess.run(
-    ["git", "ls-tree", "-r", "--name-only", commit],
-    cwd=repo_root,
-    capture_output=True,
-    text=True,
-    check=False,
-)
-suffix = "/.claude-plugin/plugin.json"
-for rel in listing.stdout.splitlines():
-    rel = rel.strip()
-    if not rel or not rel.endswith(suffix):
-        continue
-    manifest = read_json_at(repo_root, commit, rel)
-    if isinstance(manifest, dict) and manifest.get("name") == name:
-        print(rel[: -len(suffix)])
-        break
+sys.path.insert(0, sys.argv[1])
+from plugin_release_lib import classify_release_tag
+print("release" if classify_release_tag(sys.argv[2]) else "ordinary")
 PYEOF
 }
 
-# Read a unit's plugin.json AT THE COMMIT BEING PUSHED and print its
-# declared name and version, one per line. Prints nothing (both lines
-# empty) if the manifest is missing or malformed there -- callers treat
-# that as "could not be resolved", not as an implicit pass.
-read_manifest_for_unit() {
-  local commit="$1" unit="$2"
-  python3 - "$PRIMARY_ROOT" "$commit" "$unit" <<'PYEOF'
-import sys
-from pathlib import Path
-
-repo_root, commit, unit = sys.argv[1], sys.argv[2], sys.argv[3]
-
-# Same strict decoder as `resolve_unit_for_name_tag` above -- see its
-# comment. Before this, a duplicate `version` key here (invalid one first)
-# or a NaN/Infinity constant in an unchecked field parsed clean and let a
-# bad release tag reach the remote unchallenged.
-sys.path.insert(0, str(Path(repo_root) / "scripts"))
-from plugin_release_lib import read_json_at  # noqa: E402
-
-manifest = read_json_at(repo_root, commit, f"{unit}/.claude-plugin/plugin.json")
-if not isinstance(manifest, dict):
-    print("")
-    print("")
-    sys.exit(0)
-print(manifest.get("name") or "")
-print(manifest.get("version") or "")
-PYEOF
-}
-
-# Classify a tag name via `plugin_release_lib.classify_release_tag` -- the
-# ONE classifier this hook shares with `scripts/audit_release_tag.py` (see
-# that module's own docstring). Prints "name:<name>:<version>",
-# "path:<unit>:<version>", or nothing at all (not release-shaped). Before
-# this was shared, this hook classified a tag with its OWN shell glob
-# (`*--v[0-9]*.[0-9]*.[0-9]*` / `*/v[0-9]*.[0-9]*.[0-9]*`), which is LOOSER
-# than this regex: a glob's `[0-9]*` only anchors the FIRST character as a
-# digit, so an entirely unrelated tag like `notes--v1x.2y.3z` matched the
-# glob (and was refused as an unresolvable release) even though the audit's
-# own anchored regex correctly treats it as unrelated. Neither a plugin name
-# nor a unit path is expected to contain a literal colon, so the simple
-# `name:`/`path:` prefix below is unambiguous.
-classify_tag_shape() {
-  local tag_name="$1"
-  python3 - "$PRIMARY_ROOT" "$tag_name" <<'PYEOF'
-import sys
-from pathlib import Path
-
-repo_root, tag_name = sys.argv[1], sys.argv[2]
-sys.path.insert(0, str(Path(repo_root) / "scripts"))
-from plugin_release_lib import NameShapedTag, PathShapedTag, classify_release_tag  # noqa: E402
-
-shape = classify_release_tag(tag_name)
-if shape is None:
-    print("")
-elif isinstance(shape, NameShapedTag):
-    print(f"name:{shape.name}:{shape.version_text}")
-else:
-    print(f"path:{shape.unit_rel}:{shape.version_text}")
-PYEOF
-}
-
-# The host-validator step (see point 4 in this file's own header): export
-# `commit` via `git archive` and run `claude plugin validate --strict`
-# against the marketplace root AND `unit`, both materialized there --
-# `plugin_release_lib.host_validator_findings`, the SAME function
-# `scripts/audit_release_tag.py` calls, so the two can never quietly
-# disagree about what the host itself would refuse to load. Prints one
-# line per finding and returns non-zero if there is at least one.
-host_validate_release() {
-  local commit="$1" unit="$2"
-  python3 - "$PRIMARY_ROOT" "$commit" "$unit" <<'PYEOF'
-import sys
-from pathlib import Path
-
-repo_root, commit, unit = sys.argv[1], sys.argv[2], sys.argv[3]
-sys.path.insert(0, str(Path(repo_root) / "scripts"))
-from plugin_release_lib import host_validator_findings  # noqa: E402
-
-findings = host_validator_findings(Path(repo_root), commit, unit)
-if findings:
-    for finding in findings:
-        print(f"pre-push: REFUSED -- {finding}", file=sys.stderr)
-    sys.exit(1)
-print(f"pre-push: claude plugin validate --strict OK for the marketplace root and '{unit}' at {commit}.")
-sys.exit(0)
-PYEOF
-}
-
-# --- Pass 1: buffer every tag ref this invocation is about to push, before
-# checking any of them. Pairing (point 3 above) needs to know the FULL set
-# of refs this push carries; checking ref-by-ref as stdin is read cannot
-# tell "the counterpart is part of this push" from "the counterpart is not
-# there yet".
-declare -A pushed_tag_commit
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ -z "${local_ref:-}" ] && continue
-  # Deleting a ref pushes no new commit and is never a release attempt.
-  [ "${local_sha:-$ZERO_SHA}" = "$ZERO_SHA" ] && continue
 
   case "$remote_ref" in
-    refs/tags/*) : ;;
-    *) continue ;;
-  esac
-  tag_name="${remote_ref#refs/tags/}"
-
-  commit="$(git rev-parse "${local_sha}^{commit}" 2>/dev/null || true)"
-  [ -z "$commit" ] && continue
-
-  pushed_tag_commit["$tag_name"]="$commit"
-done
-
-# --- Pass 2: check every release-shaped tag in the buffered set.
-for tag_name in "${!pushed_tag_commit[@]}"; do
-  commit="${pushed_tag_commit[$tag_name]}"
-
-  unit=""
-  name=""
-  tag_version=""
-  counterpart=""
-
-  classification="$(classify_tag_shape "$tag_name")"
-  if [ -z "$classification" ]; then
-    continue
-  fi
-
-  case "$classification" in
-    name:*)
-      rest="${classification#name:}"
-      name="${rest%%:*}"
-      tag_version="${rest#*:}"
-      unit="$(resolve_unit_for_name_tag "$commit" "$name")"
-      [ -n "$unit" ] && counterpart="$unit/v$tag_version"
-      ;;
-    path:*)
-      rest="${classification#path:}"
-      unit="${rest%%:*}"
-      tag_version="${rest#*:}"
+    refs/tags/*)
+      tag_name="${remote_ref#refs/tags/}"
+      if ! kind="$(tag_kind "$tag_name")"; then
+        echo "pre-push: REFUSED -- the helper that classifies tags could not run, so '$tag_name' cannot be judged." >&2
+        status=1
+        continue
+      fi
+      case "$kind" in
+        release)
+          echo "pre-push: REFUSED -- '$tag_name' is a release tag. Release tags are created by the release workflow on a merged release pull request, never pushed from a clone." >&2
+          status=1
+          continue
+          ;;
+        ordinary) : ;;
+        *)
+          echo "pre-push: REFUSED -- the tag classifier gave an answer that is neither release nor ordinary, so '$tag_name' cannot be judged." >&2
+          status=1
+          continue
+          ;;
+      esac
       ;;
   esac
 
-  if [ -z "$unit" ]; then
-    echo "pre-push: REFUSED -- '$tag_name' looks like a release tag but no unit could be resolved for it at $commit." >&2
-    status=1
-    continue
-  fi
-
-  # Path-shaped tags need the manifest read anyway (for the version check
-  # below); reuse that read for the counterpart's name too, rather than
-  # resolving it twice.
-  mapfile -t manifest_lines < <(read_manifest_for_unit "$commit" "$unit")
-  declared_name="${manifest_lines[0]:-}"
-  declared_version="${manifest_lines[1]:-}"
-
-  if [ -z "$counterpart" ]; then
-    if [ -z "$declared_name" ]; then
-      echo "pre-push: REFUSED -- '$tag_name' names '$unit', but its plugin.json at $commit has no readable name to pair against." >&2
+  scanned=1
+  if [ -z "$LIST" ]; then
+    if [ "$MAINTAINER" = "true" ]; then
+      echo "pre-push: REFUSED -- this clone is marked a maintainer clone (privatenames.maintainer) but privatenames.file is not set, so the push cannot be scanned." >&2
       status=1
-      continue
     fi
-    counterpart="$declared_name--v$tag_version"
+  # One call per record: the destination ref name, every tag object on the way
+  # to the commit (its message and tagger), a refusal when the ref ends at
+  # anything but a commit, and the commits. A new ref is scanned over every
+  # commit reachable from the pushed object, never minus remote-tracking refs.
+  elif ! python3 "$SCRIPTS/scan_private_names.py" push-ref --list "$LIST" --remote "$REMOTE_NAME" \
+      --remote-ref "$remote_ref" --local-sha "$local_sha" --remote-sha "$remote_sha"; then
+    echo "pre-push: REFUSED -- a ref of this push carries a private name or a workflow-skip instruction, points at something that is not a commit, or the private-name list could not be used." >&2
+    status=1
+    scanned=0
   fi
 
-  # Point 2: the tag's OWN version must equal the manifest's, at the exact
-  # commit the tag names -- the release-version guard never reads the tag
-  # name, so a mismatch here would otherwise pass it unnoticed.
-  if [ -z "$declared_version" ]; then
-    echo "pre-push: REFUSED -- '$tag_name' names '$unit', whose plugin.json at $commit has no readable version." >&2
-    status=1
-  elif [ "$declared_version" != "$tag_version" ]; then
-    echo "pre-push: REFUSED -- '$tag_name' declares version $tag_version, but $unit/.claude-plugin/plugin.json at $commit declares $declared_version." >&2
-    status=1
-  fi
-
-  # Point 3: the counterpart tag must be part of THIS SAME PUSH, at the
-  # SAME commit -- not merely present somewhere in this repository's tags.
-  if [ -z "${pushed_tag_commit[$counterpart]:-}" ]; then
-    echo "pre-push: REFUSED -- '$tag_name' is missing its counterpart tag '$counterpart' in this push. A release must push both the path-shaped and name-shaped tag together." >&2
-    status=1
-  elif [ "${pushed_tag_commit[$counterpart]}" != "$commit" ]; then
-    echo "pre-push: REFUSED -- '$tag_name' and its counterpart '$counterpart' point at different commits in this push (${pushed_tag_commit[$counterpart]} vs $commit)." >&2
-    status=1
-  fi
-
-  echo "pre-push: release-version guard -- verifying '$unit' at $commit (pushing $tag_name)"
-  if ! python3 "$GUARD" verify "$unit" --repo-root "$PRIMARY_ROOT" --head-ref "$commit"; then
-    echo "pre-push: REFUSED -- '$tag_name' names a release the release-version guard does not accept for '$unit'." >&2
-    status=1
-  else
-    # Point 4 (see this file's own header): the host validator, MANDATORY
-    # here. Nested behind the release-version guard passing -- see the
-    # header comment on point 4 for why this does not also run against a
-    # release this repository's own checks already refused.
-    if ! command -v claude >/dev/null 2>&1; then
-      echo "pre-push: REFUSED -- '$tag_name' names a release, but the 'claude' CLI is not on PATH. A release cannot be cut without the host validator (claude plugin validate --strict) able to check the manifests it publishes." >&2
-      status=1
-    else
-      echo "pre-push: claude plugin validate --strict -- checking the marketplace root and '$unit' at $commit (complements, does not replace, the checks above)"
-      if ! host_validate_release "$commit" "$unit"; then
+  # A record the scan refused is not checked further: the checks print the
+  # branch's name, which the scan just found a private name in.
+  case "$remote_ref" in
+    refs/heads/*)
+      if [ "$scanned" = 1 ] && [ "$local_sha" != "$ZERO_SHA" ] && ! check_branch "${remote_ref#refs/heads/}" "$local_sha"; then
+        echo "pre-push: REFUSED -- the checks of a pushed branch did not pass." >&2
         status=1
       fi
-    fi
-  fi
+      ;;
+  esac
 done
+
+if [ -z "$LIST" ] && [ "$MAINTAINER" != "true" ]; then
+  echo "pre-push: this is a contributor's clone (privatenames.maintainer is false) and privatenames.file is not set, so the private-name scan was skipped. Its work reaches main only through a maintainer's local squash, which scans it." >&2
+fi
 
 exit "$status"

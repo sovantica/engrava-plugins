@@ -1,94 +1,98 @@
-# DETECTION, not PREVENTION. This job only ever runs from the `push: tags`
-# trigger below -- which fires AFTER a tag has already reached this
-# repository's remote. Nothing in this workflow can stop a bad release tag
-# from existing; it can only make one visible, failing loudly in CI on this
-# repository's own history.
+# The tag audit: DETECTION, not prevention. After each release run, and once a
+# day, every release tag is checked for four things: the manifest at the tag
+# declares the tag's version, the tag's commit is on main's first-parent line,
+# versions rise along that line, and the GitHub Release exists. The rulesets and
+# release.yml are what stop a bad tag; this makes one visible. See
+# scripts/audit_release_tag.py.
 #
-# The actual prevention point is `.githooks/pre-push` (see that file's own
-# header). It is optional client-side code: `--no-verify` bypasses it, an
-# uninstalled hook bypasses it entirely (nothing forces `make install` to
-# have been run before someone pushes), and GitHub's branch protection does
-# not govern tags at all -- there is no server-side gate this workflow could
-# be replacing. This job exists only to catch what a missing or bypassed
-# hook let through, after the fact.
-#
-# It runs `scripts/audit_release_tag.py`, which resolves the pushed tag's
-# unit and calls `check_release_version.verify` -- the SAME guard the hook
-# itself calls, not a reimplementation of it.
-#
-# Same two-job split as the other version guards: `test-suite` proves the
-# resolution/audit LOGIC against disposable fixtures on every pull request,
-# so a regression in `audit_release_tag.py` is caught before it ever reaches
-# this workflow's real trigger; `audit` is that real trigger, live against
-# this repository's own tag namespace.
-#
-# ## The host validator here is a DISCLOSED gap, not a silent one
-#
-# Once `verify` accepts a pushed tag, `audit_release_tag.py` also runs
-# `claude plugin validate --strict` against the marketplace root and the
-# audited unit (see `plugin_release_lib.host_validator_findings`) -- the
-# SAME step `.githooks/pre-push` runs, and MANDATORY there (a release
-# cannot be cut on a machine that cannot run it). This runner does not
-# install the Claude Code CLI -- neither job below does, matching `ci.yml`'s
-# own header on the same point -- so that step is skipped here, and
-# `audit_release_tag.py` says so loudly in its own output rather than
-# passing silently. This is acceptable ONLY because detection is not this
-# workflow's job's whole story: `.githooks/pre-push` is the actual
-# enforcement point for the host validator, same as it is for everything
-# else this audit re-checks after the fact.
-#
-# ## What this workflow does NOT see, and why the claim above stops there
-#
-# GitHub only runs a workflow that exists at the ref an event targets. A
-# `push: tags` event is no exception: if the tag being pushed points at a
-# commit from BEFORE this workflow file was added to the branch it lives
-# on, the tag push never launches this job at all -- there is no history of
-# "workflows that used to exist" for GitHub to consult. A tag pushed today
-# against last year's commit is audited; a tag pushed today that some
-# earlier, unaudited process already created and is only NOW reaching this
-# remote (e.g. a mirrored or delayed push) is not, silently. This workflow
-# does not claim otherwise, and nothing in this repository currently sweeps
-# for that class of tag after the fact -- catching it requires manually
-# running `python3 scripts/audit_release_tag.py <tag-name>` against the tag
-# in question.
+# The same runs scan the head commit of main for private names, as release.yml
+# scans each new head: a squash commit whose message or content was edited at
+# merge time is found here within a day even when no release run follows it. A
+# hit fails the run.
 
-name: Release Tag Audit (detection, not prevention)
+name: Release tag audit
 
 on:
-  push:
-    tags:
-      - "**"
-  pull_request:
-    branches: [main, "release/**"]
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  schedule:
+    - cron: "43 4 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-jobs:
-  test-suite:
-    name: Audit logic (fixture-based)
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Run the release-tag-audit's own test suite
-        run: python3 scripts/tests/test_audit_release_tag.py
+env:
+  # Every checkout here fetches the whole history with every tag, so the local
+  # tags decide whether a release tag exists and origin is not asked.
+  PLUGIN_RELEASE_TAGS_COMPLETE: "1"
 
+jobs:
   audit:
-    name: Audit a pushed tag after the fact
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    name: Audit every release tag
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - run: git fetch --tags --force
-      - uses: actions/setup-python@v7
+          fetch-tags: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Verify the pushed tag with the same guard pre-push uses
-        working-directory: scripts
-        run: python3 audit_release_tag.py "${{ github.ref_name }}"
+      - name: Audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/audit_release_tag.py --main-ref refs/remotes/origin/main
+
+  head-scan:
+    name: Scan the head of main
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Scan the head of main for private names
+        env:
+          PRIVATE_NAMES_LIST: ${{ secrets.PRIVATE_NAMES_LIST }}
+        run: |
+          if [ -z "$PRIVATE_NAMES_LIST" ]; then
+            echo "::error::The private-name list is not configured, so the head of main cannot be scanned."
+            exit 1
+          fi
+          head="$(git rev-parse --verify --quiet refs/remotes/origin/main)" || {
+            echo "::error::This checkout holds no refs/remotes/origin/main, so the head of main cannot be found."
+            exit 1
+          }
+          empty_tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          parent="$(git rev-parse --verify --quiet "${head}^1")" || {
+            echo "::error::The head of main ($head) has no parent, so there is no base revision to take the scanner from."
+            exit 1
+          }
+          scanner="$RUNNER_TEMP/base-scanner/scan_private_names.py"
+          mkdir -p "$RUNNER_TEMP/base-scanner"
+          if git cat-file -e "${parent}:scripts/scan_private_names.py" 2>/dev/null; then
+            git show "${parent}:scripts/scan_private_names.py" > "$scanner"
+            exemptions="$parent"
+            echo "The parent's scanner runs, with exemptions from the parent's file."
+          elif [ "$(git rev-parse "${parent}^{tree}")" = "$empty_tree" ]; then
+            git show "${head}:scripts/scan_private_names.py" > "$scanner"
+            exemptions="$head"
+            echo "The parent is the empty root (the first release): this commit's own scanner runs, with exemptions from its own file."
+          else
+            echo "::error::The parent of the head of main ($head) holds no scanner and is not the empty root, so the scan cannot run."
+            exit 1
+          fi
+          list="$RUNNER_TEMP/private-names.txt"
+          printf '%s\n' "$PRIVATE_NAMES_LIST" > "$list"
+          status=0
+          python3 "$scanner" commits --list "$list" --repo . --exemptions-rev "$exemptions" --no-info-exemptions \
+            -- -n 1 "$head" || status=$?
+          rm -f "$list"
+          exit "$status"

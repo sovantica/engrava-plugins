@@ -6,18 +6,24 @@
 #
 # Two things happen here:
 #
-#   1. core.hooksPath is pointed at .githooks/, using an ABSOLUTE path rather
-#      than the literal string ".githooks". A relative value is resolved per
-#      checkout: a linked worktree on a branch that lays .githooks/ out
-#      differently -- or lacks it entirely -- would silently run that
-#      branch's own copy, or nothing at all, with the commit still
-#      succeeding. An absolute path resolved once here is the same file from
-#      every worktree of this repository. See CONTRIBUTING.md.
-#
-#      This repository's .githooks/ carries more than one hook (commit-msg
-#      and pre-push, at minimum) -- `core.hooksPath` wires all of them at
-#      once, and `chmod +x "$HOOKS_DIR"/*` below makes each executable
-#      without this script needing to know their names.
+#   1. The hooks in .githooks/, with every script they run (the tracked files
+#      under scripts/, the test suites aside), are copied AS COMMITTED AT HEAD
+#      into a new directory in the clone's git directory,
+#      `<git-common-dir>/engrava-hooks.d/<commit>.<random>/`: the hooks at its
+#      top, the scripts in its `scripts/`. Only once that copy is complete is
+#      core.hooksPath set, in this clone's local configuration, to it by an
+#      ABSOLUTE path (git replaces its configuration file in one rename). So
+#      at every moment core.hooksPath names a complete copy: the old one until
+#      the switch, the new one after it; an install that stops part way leaves
+#      the old one in force. No copy is ever removed: a git command that read
+#      the old value before the switch, or another install running at the same
+#      time, still finds the copy it named. Earlier copies are small and stay
+#      in engrava-hooks.d. No checkout touches the git directory, so checking out an older
+#      commit, or the empty root, can neither replace nor remove the hooks; a
+#      hook that cannot find what it needs refuses. Every worktree of this
+#      repository runs the same installed copy. Run it again after the hooks or
+#      the scripts change: `make check` (hooks-active) fails until the installed
+#      copy equals HEAD's tracked files byte for byte. See CONTRIBUTING.md.
 #
 #   2. commitlint's own dependencies are installed into this repository's
 #      node_modules/ (git-ignored), pinned to the same versions
@@ -27,15 +33,14 @@
 #      primary checkout, and not be reinstalled per worktree. Only the
 #      config commitlint enforces (.commitlintrc.js, commit-scopes.json)
 #      stays branch-local, by design: it is checked-out, tracked content.
+#      `--no-commitlint` skips this step (the test suites use it); the
+#      commit-msg hook then refuses every commit until it has run.
 set -euo pipefail
 
 # core.hooksPath lives in this repository's SHARED .git/config -- one value
-# for every worktree. Setting it from a linked worktree would repoint every
-# checkout's hooks at *this* worktree's .githooks/, a directory that
-# disappears the moment this worktree is removed -- silently leaving every
-# checkout, including the primary one, with no hook running at all.
-# Confirmed live during development: one run from a linked worktree changed
-# the value in the real repository's shared config.
+# for every worktree -- and the installed copy is the one every worktree runs.
+# It is installed from the primary checkout only, whose branch is what every
+# checkout's hooks then are, and where commitlint lives.
 #
 # Detected via --git-dir vs --git-common-dir rather than by comparing
 # working-tree paths: they are equal only in the primary checkout. A linked
@@ -53,24 +58,76 @@ if [ "$GIT_DIR" != "$GIT_COMMON_DIR" ]; then
   cat >&2 <<EOF
 install_hooks: refusing to run from a linked worktree.
 core.hooksPath is shared by every worktree of this repository. Installing
-from here would repoint all of them at this worktree's .githooks/, which
-disappears when this worktree does.
+from here would give all of them this worktree's branch's hooks, and
+commitlint is installed at the primary checkout.
 Run 'make install' from the primary checkout instead: $PRIMARY_ROOT
 EOF
   exit 1
 fi
 
 TOPLEVEL="$PRIMARY_ROOT"
-HOOKS_DIR="$TOPLEVEL/.githooks"
+HOOKS_ROOT="$GIT_COMMON_DIR/engrava-hooks.d"
 
-if [ ! -d "$HOOKS_DIR" ]; then
-  echo "install_hooks: $HOOKS_DIR not found" >&2
+WITH_COMMITLINT=1
+for arg in "$@"; do
+  case "$arg" in
+    --no-commitlint) WITH_COMMITLINT=0 ;;
+    *) echo "install_hooks: unknown argument '$arg'" >&2; exit 2 ;;
+  esac
+done
+
+# What is installed: every tracked file under .githooks and scripts at HEAD,
+# the test suites aside -- the same set `scripts/check_hooks_active.sh` compares.
+LISTING="$(git ls-tree -r HEAD -- .githooks scripts)"
+# A here-string, not a pipe: under pipefail, grep -q stopping at the first match
+# could fail the writer and read as "not found".
+if ! grep -q $'\t.githooks/pre-push$' <<<"$LISTING"; then
+  echo "install_hooks: HEAD holds no .githooks/pre-push; check out the branch whose hooks you mean to install" >&2
   exit 1
 fi
 
-chmod +x "$HOOKS_DIR"/* 2>/dev/null || true
-git config core.hooksPath "$HOOKS_DIR"
-echo "Git hooks wired: core.hooksPath = $HOOKS_DIR"
+# A linked engrava-hooks.d would put the copies wherever the link points, and
+# mkdir -p below would follow it. Refused with the words hooks-active uses.
+if [ -L "$HOOKS_ROOT" ]; then
+  echo "✗ $HOOKS_ROOT is a link, and a linked directory of installed hook copies is refused." >&2
+  echo "  Do not push until 'make check' passes again: the hooks may be reached through that link." >&2
+  echo "  First remove the link at $HOOKS_ROOT, then run 'make install' from the primary checkout." >&2
+  exit 1
+fi
+mkdir -p "$HOOKS_ROOT"
+STAGE="$(mktemp -d "$HOOKS_ROOT/$(git rev-parse --short=12 HEAD).XXXXXX")"
+# While the copy is being built nothing names it, so an install that stops here
+# removes it. The handler is disarmed before core.hooksPath is written: once the
+# write has been attempted, the copy may be named (and read by a push) and is
+# never removed; a write that fails leaves an unused copy behind.
+trap 'rm -rf -- "$STAGE"' EXIT
+mkdir -p "$STAGE/scripts"
+while IFS=$'\t' read -r meta path; do
+  read -r mode kind object <<<"$meta"
+  [ "$kind" = "blob" ] || continue
+  case "$path" in
+    scripts/tests/*) continue ;;
+    .githooks/*) target="$STAGE/${path#.githooks/}" ;;
+    scripts/*) target="$STAGE/$path" ;;
+    *) continue ;;
+  esac
+  mkdir -p "$(dirname "$target")"
+  git cat-file blob "$object" > "$target"
+  case "$path" in
+    .githooks/*) chmod 755 "$target" ;;
+    *) if [ "$mode" = "100755" ]; then chmod 755 "$target"; else chmod 644 "$target"; fi ;;
+  esac
+done <<<"$LISTING"
+chmod 755 "$STAGE"
+# The switch: the new copy is complete, and core.hooksPath now names it.
+trap - EXIT
+git config --local core.hooksPath "$STAGE"
+echo "Git hooks installed: core.hooksPath = $STAGE (copied from HEAD $(git rev-parse --short HEAD))"
+
+if [ "$WITH_COMMITLINT" = 0 ]; then
+  echo "install_hooks: --no-commitlint: commitlint not installed; the commit-msg hook refuses commits until it is"
+  exit 0
+fi
 
 if command -v npm >/dev/null 2>&1; then
   echo ">> Installing commitlint (used by the commit-msg hook)"

@@ -1,0 +1,270 @@
+# The release workflow: the one place a release tag and a GitHub Release are
+# created.
+#
+# It runs on every push to `main` and can be dispatched by hand on `main` to
+# finish a run. Whatever the plan, every run first scans the new head of `main`
+# for private names (its message, author and committer, and its change against
+# its first parent) and fails on a hit, before anything else: a squash message
+# edited in the merge dialog reaches `main` after every pull-request check has
+# run, and this is where it is read. The scanner and the exemptions are the
+# parent's; only when the parent is the empty root (the first release, which the
+# Owner reviewed whole) are they the commit's own. What the run then does is
+# decided by `scripts/release_tag.py plan`, from the version the manifest declares
+# at the head of `main`:
+#
+#   create      the tag `<name>--vX.Y.Z` does not exist. The gates that read the
+#               tree run on this commit, and only if they pass is the tag created,
+#               as an annotated tag on this commit;
+#   exists      the tag exists on this commit. Nothing is created but the GitHub
+#               Release, if a stopped run left it missing;
+#   no-release  the tag exists on another commit and the installed surface has not
+#               changed since: a commit of the no-release lane. Nothing is created
+#               and the run passes;
+#   fail        the tag exists on another commit and the installed surface has
+#               changed since, or the declared version is not higher than the
+#               newest release tag, or the first release has no passing install
+#               rehearsal record for this commit.
+#
+# A run that stops before the tag left nothing behind and is dispatched again.
+# A run that stops after it is finished by the same dispatch. EVERY run, one that
+# creates nothing and one for a commit of the no-release lane included, also
+# creates the GitHub Release of any release tag on main that lacks one, from
+# that tag's own CHANGELOG section. A run that creates a tag first confirms,
+# twice, that its commit is still the tip of main, so a queued or retried run
+# for a superseded commit cannot create the tag.
+#
+# ## The install rehearsal record, before the first release
+#
+# Before any release tag exists the run needs the record of the install
+# rehearsal made on the head of `main`: dispatch the workflow with
+# `rehearsal_commit` set to the full id of the commit rehearsed and
+# `rehearsal_result` set to `pass`. A push run, a missing record, a failing one
+# or one naming another commit fails, and the first tag is not created.
+#
+# ## Why the tags can only come from here
+#
+# This is the only workflow that declares `environment: release`, literally (a
+# required check refuses any other that does, and refuses an expression here).
+# That environment admits only the branch `main`, and holds the release App's
+# credentials, so a workflow on any other branch cannot mint the token. The token
+# is minted without naming an owner or another repository, so it is scoped to
+# this repository, and only after every gate has passed. `GITHUB_TOKEN` stays
+# read-only. The rulesets let only the App create a release tag, and let no one
+# move or delete one.
+#
+# Inputs reach the shell through `env:`, never through `${{ }}` inside a script.
+# Every third-party action is pinned by commit id, with its release noted.
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      rehearsal_commit:
+        description: "Before the first release only: the full id of the commit the install rehearsal was made on"
+        required: false
+        type: string
+      rehearsal_result:
+        description: "Before the first release only: the rehearsal's result, pass or fail"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  # The one place this workflow pins Claude Code, for the host validator.
+  CLAUDE_CODE_VERSION: "2.1.309"
+  # Every checkout here fetches the whole history with every tag, so the local
+  # tags decide whether a release tag exists and origin is not asked.
+  PLUGIN_RELEASE_TAGS_COMPLETE: "1"
+
+jobs:
+  release:
+    name: Cut the release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    steps:
+      - name: Refuse to run from any ref but main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases are cut only from main, and this run is on $GITHUB_REF."
+            exit 1
+          fi
+
+      - name: Check out main with its tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Scan the new head of main for private names
+        env:
+          PRIVATE_NAMES_LIST: ${{ secrets.PRIVATE_NAMES_LIST }}
+        run: |
+          if [ -z "$PRIVATE_NAMES_LIST" ]; then
+            echo "::error::The private-name list is not configured, so the new head of main cannot be scanned."
+            exit 1
+          fi
+          empty_tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          parent="$(git rev-parse --verify --quiet "${GITHUB_SHA}^1")" || {
+            echo "::error::$GITHUB_SHA has no parent, so there is no base revision to take the scanner from."
+            exit 1
+          }
+          scanner="$RUNNER_TEMP/base-scanner/scan_private_names.py"
+          mkdir -p "$RUNNER_TEMP/base-scanner"
+          if git cat-file -e "${parent}:scripts/scan_private_names.py" 2>/dev/null; then
+            git show "${parent}:scripts/scan_private_names.py" > "$scanner"
+            exemptions="$parent"
+            echo "The parent's scanner runs, with exemptions from the parent's file."
+          elif [ "$(git rev-parse "${parent}^{tree}")" = "$empty_tree" ]; then
+            git show "${GITHUB_SHA}:scripts/scan_private_names.py" > "$scanner"
+            exemptions="$GITHUB_SHA"
+            echo "The parent is the empty root (the first release): this commit's own scanner runs, with exemptions from its own file."
+          else
+            echo "::error::The parent of $GITHUB_SHA holds no scanner and is not the empty root, so the scan cannot run."
+            exit 1
+          fi
+          list="$RUNNER_TEMP/private-names.txt"
+          printf '%s\n' "$PRIVATE_NAMES_LIST" > "$list"
+          status=0
+          python3 "$scanner" commits --list "$list" --repo . --exemptions-rev "$exemptions" --no-info-exemptions \
+            -- -n 1 "$GITHUB_SHA" || status=$?
+          rm -f "$list"
+          exit "$status"
+
+      - name: Decide what this run does
+        id: plan
+        env:
+          REHEARSAL_COMMIT: ${{ inputs.rehearsal_commit }}
+          REHEARSAL_RESULT: ${{ inputs.rehearsal_result }}
+        run: |
+          set +e
+          python3 scripts/release_tag.py plan --head "$GITHUB_SHA" \
+            --rehearsal-commit "$REHEARSAL_COMMIT" --rehearsal-result "$REHEARSAL_RESULT" \
+            > "$RUNNER_TEMP/plan.txt"
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/plan.txt"
+          cat "$RUNNER_TEMP/plan.txt" >> "$GITHUB_OUTPUT"
+          exit "$code"
+
+      - name: Set up Node
+        if: steps.plan.outputs.action == 'create'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Install the pinned Claude Code
+        if: steps.plan.outputs.action == 'create'
+        run: |
+          mkdir -p "$RUNNER_TEMP/claude-code"
+          npm install --prefix "$RUNNER_TEMP/claude-code" --no-audit --no-fund \
+            "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+          echo "$RUNNER_TEMP/claude-code/node_modules/.bin" >> "$GITHUB_PATH"
+          reported="$("$RUNNER_TEMP/claude-code/node_modules/.bin/claude" --version)"
+          echo "claude --version reports: $reported"
+          if [ "${reported%% *}" != "$CLAUDE_CODE_VERSION" ]; then
+            echo "::error::Expected Claude Code $CLAUDE_CODE_VERSION, but claude --version reports: $reported"
+            exit 1
+          fi
+
+      - name: Run the tree gates on this commit
+        if: steps.plan.outputs.action == 'create'
+        run: python3 scripts/check_release_tree.py --host-validator require
+
+      - name: Read the release notes
+        if: steps.plan.outputs.action == 'create' || steps.plan.outputs.action == 'exists'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: python3 scripts/release_tag.py notes --head HEAD --version "$VERSION" > "$RUNNER_TEMP/notes.md"
+
+      - name: Confirm this commit is still the tip of main
+        if: steps.plan.outputs.action == 'create'
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          encoded="$(printf 'x-access-token:%s' "$READ_TOKEN" | base64 -w0)"
+          echo "::add-mask::$encoded"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $encoded" \
+            fetch --no-tags origin main
+          tip="$(git rev-parse FETCH_HEAD)"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_SHA is no longer the tip of main ($tip is). A stale run does not create the tag."
+            exit 1
+          fi
+
+      - name: Mint the release App token
+        if: steps.plan.outputs.action == 'create'
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Create the tag on this commit
+        if: steps.plan.outputs.action == 'create'
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          GIT_COMMITTER_NAME: "github-actions[bot]"
+          GIT_COMMITTER_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
+        run: |
+          encoded="$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 -w0)"
+          echo "::add-mask::$encoded"
+          tip="$(git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $encoded" ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_SHA is no longer the tip of main ($tip is). A stale run does not create the tag."
+            exit 1
+          fi
+          git tag -a "$TAG" -m "$TAG" "$GITHUB_SHA"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $encoded" \
+            push origin "refs/tags/$TAG"
+
+      - name: Find the release tags on main that have no GitHub Release
+        id: missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          list="$(python3 scripts/release_missing.py --main-ref refs/remotes/origin/main | tr '\n' ' ')"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          echo "Missing a GitHub Release: ${list:-none}"
+
+      - name: Mint the release App token for the missing releases
+        if: steps.missing.outputs.list != '' && steps.plan.outputs.action != 'create'
+        id: app-token-late
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Create every missing GitHub Release from its tag's CHANGELOG section
+        if: steps.missing.outputs.list != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || steps.app-token-late.outputs.token }}
+          MISSING: ${{ steps.missing.outputs.list }}
+        run: |
+          for tag in $MISSING; do
+            version="${tag##*--v}"
+            python3 scripts/release_tag.py notes --head "${tag}^{commit}" --version "$version" > "$RUNNER_TEMP/notes.md"
+            gh release create "$tag" --verify-tag --title "$tag" --notes-file "$RUNNER_TEMP/notes.md"
+          done

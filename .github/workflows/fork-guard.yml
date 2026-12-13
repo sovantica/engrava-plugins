@@ -1,0 +1,52 @@
+# The fork guard: a pull request from a fork never merges, and that refusal is
+# decided on the BASE side, not by code the fork supplies.
+#
+# It runs on pull_request_target, so the workflow file is the base branch's, and it
+# decides from the event's metadata alone: no checkout, no script from the head, no
+# secret. The head-executed pull-request checkers (release-pull-request.yml)
+# keep their own refusal of a head repository other than the base as a second line,
+# but a fork that rewrote a checker would not be stopped by it; this job is the
+# line that does not depend on the head.
+#
+# Branch protection: once the first release pull request has merged, require this
+# check, "Refuse a pull request from a fork", for both lanes (a release pull request
+# and a no-release pull request). It runs, and passes, for every pull request from
+# this repository. It is not required before then: the first release pull request's
+# base is the empty root commit, which holds no workflow, so nothing on the base
+# side can run this check for it. Until that pull request has merged, the only pull
+# request a maintainer merges is the same-repository head release/engrava-v0.1.0,
+# and the pull-request checkers' own refusal of a fork still applies.
+#
+# A required check is matched by its name, not tied to the workflow that reports
+# it, and a fork's own workflow could report a check of the same name. So, in the
+# repository's Actions settings: while the repository is private, workflows do not
+# run for pull requests from forks; once it is public, every workflow run for an
+# outside contributor waits for the Owner's approval. And the Owner merges no pull
+# request from a fork, whatever its checks say: an accepted outside contribution is
+# fetched and squash-merged locally into a staging branch, where the local checks
+# read it.
+
+name: Fork guard
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize]
+
+permissions: {}
+
+jobs:
+  refuse-fork:
+    name: Refuse a pull request from a fork
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Compare the head repository with the base repository
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.repository }}
+        run: |
+          if [ "$HEAD_REPO" != "$BASE_REPO" ]; then
+            echo "::error::The head repository is $HEAD_REPO, not $BASE_REPO. A pull request from a fork never merges."
+            exit 1
+          fi
+          echo "The head repository is this repository."

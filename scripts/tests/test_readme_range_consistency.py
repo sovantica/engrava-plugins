@@ -31,6 +31,8 @@ Run via `make gate` or directly:
 
 from __future__ import annotations
 
+import isolate  # noqa: F401  (first: the caller's git configuration must not leak into a test)
+
 import json
 import os
 import subprocess

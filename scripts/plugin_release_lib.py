@@ -1,16 +1,17 @@
-"""Shared logic for the two release-time version guards.
+"""Shared logic for the release-time guards and the release pull-request checks.
 
-Both guards read the same three things about a bundle ("unit"): its
+The guards read the same three things about a bundle ("unit"): its
 `plugin.json`, the root marketplace manifest's entry for it, and its
 `.mcp.json`. This module is the one place that knows how to read those
-three things, how a Conventional Commit maps to a semver bump, how the two
-release-tag shapes pair up, and how a unit's "surface" is filtered out of a
-commit range. Neither guard script re-implements any of it -- this is the executable form
-of the bundle version scheme this repository follows: each bundle carries
-its own semver in its `plugin.json`, a release cuts two git tags at the same
-commit (a path-shaped one this repository's guards read, and a name-shaped
-one the host's own dependency resolver reads), and the size of a version
-bump is governed by the portfolio's Conventional-Commit-to-semver map.
+three things, how a release's size is computed from the commits behind it
+(the classifier: net-zero first, then pairwise revert cancellation, then the
+size map), how the one release tag of a unit is resolved, and how a unit's
+"surface" is filtered out of a commit range. No script re-implements any of
+it. It is the executable form of the bundle version scheme this repository
+follows: each bundle carries its own semver in its `plugin.json`, a release
+is one tag, `<name>--vX.Y.Z`, created by a workflow on the commit of a
+release pull request, and the size of a version bump is governed by the
+Conventional-Commit-to-semver map below.
 
 No third-party dependency, so it runs in CI unchanged.
 
@@ -25,7 +26,7 @@ to make that operation's general case correct.
 1. **A plugin is never renamed IN PLACE.** `resolve_baseline` used to
    discover the plugin's historical name at each candidate release's own
    commit, so a rename between releases would still resolve the
-   release-tag pairing correctly. That discovery machinery is gone.
+   release tag correctly. That discovery machinery is gone.
    Renaming a bundle changes its install coordinates and forces every user
    to reinstall -- treating it as a routine, guard-mediated release
    operation buys nothing and cost two defects in the discovery logic it
@@ -78,6 +79,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -87,6 +89,13 @@ from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path, PurePosixPath
 from typing import Iterator, NoReturn
+
+# A replace ref (`git replace`) would show these checks objects other than the ones
+# a push or a merge carries. Every git call of this module, and of every script that
+# imports it, reads the real objects.
+os.environ["GIT_NO_REPLACE_OBJECTS"] = "1"
+
+RELEASE_NAME = "engrava"
 
 MARKETPLACE_REL = ".claude-plugin/marketplace.json"
 PLUGIN_MANIFEST_REL = ".claude-plugin/plugin.json"
@@ -273,6 +282,23 @@ class GitError(RuntimeError):
     """A git invocation failed. The message is git's own stderr."""
 
 
+def one_line(exc: BaseException) -> str:
+    """An error's message on one line: git's stderr can run to several."""
+    return " ".join(str(exc).split()) or type(exc).__name__
+
+
+def exit_on_git_error(main, argv: list[str]) -> int:
+    """Run a script's `main(argv)`; a `GitError` that reaches it (a base that
+    does not resolve, a file that cannot be read) ends the script with exit 1
+    and one line naming the script and git's reason, never a traceback and
+    never a pass."""
+    try:
+        return main(argv)
+    except GitError as exc:
+        print(f"{Path(argv[0]).name}: refused: {one_line(exc)}", file=sys.stderr)
+        return 1
+
+
 def run_git(repo_root: Path, *args: str) -> str:
     """Run `git <args>` in repo_root and return stdout, stripped.
 
@@ -317,26 +343,71 @@ def unit_relative_path(repo_root: Path, unit_dir: Path) -> str:
     return PurePosixPath(rel).as_posix()
 
 
+def _tree_entry(repo_root: Path, ref: str, rel_path: str) -> list[str] | None:
+    """The `[mode, type, oid]` of rel_path's own entry in ref's tree, or None
+    when the tree has no entry at that exact path. A ref that does not resolve
+    or a tree that cannot be read raises `GitError`."""
+    listing = subprocess.run(
+        ["git", "ls-tree", "-z", f"{ref}^{{tree}}", "--", rel_path],
+        cwd=repo_root,
+        capture_output=True,
+        text=False,
+        check=False,
+        env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"},
+    )
+    if listing.returncode != 0:
+        raise GitError(
+            f"could not list {rel_path} at {ref}: "
+            + (listing.stderr.decode("utf-8", "replace").strip() or f"git ls-tree exited {listing.returncode}")
+        )
+    for raw in listing.stdout.split(b"\0"):
+        meta, sep, path = raw.partition(b"\t")
+        if sep and path.decode("utf-8", "surrogateescape") == rel_path:
+            return meta.decode("ascii", "replace").split()
+    return None
+
+
+def file_mode_at(repo_root: Path, ref: str, rel_path: str) -> str | None:
+    """The mode of rel_path's own entry at ref (`100644`, `100755`, ...), or None
+    when ref's tree has no entry there."""
+    entry = _tree_entry(repo_root, ref, rel_path)
+    return entry[0] if entry else None
+
+
 def read_bytes_at(repo_root: Path, ref: str, rel_path: str) -> bytes | None:
     """Return the raw bytes of rel_path at ref, or None if it does not exist
     there. Deliberately `text=False` (raw bytes, not `subprocess`'s own
-    text-mode decoding): `text=True` would decode `git show`'s stdout using
-    the locale's encoding, INSIDE the subprocess call, with no way for a
-    caller here to catch a resulting `UnicodeDecodeError` as anything but an
-    uncaught exception -- exactly what invalid UTF-8 / UTF-16 input used to
-    do. Decoding is `strict_json_decode`'s job now, on the raw bytes this
+    text-mode decoding): `text=True` would decode the blob using the locale's
+    encoding, INSIDE the subprocess call, with no way for a caller here to
+    catch a resulting `UnicodeDecodeError` as anything but an uncaught
+    exception -- exactly what invalid UTF-8 / UTF-16 input used to do.
+    Decoding is `strict_json_decode`'s job now, on the raw bytes this
     returns, so a bad encoding is a `JsonReadError` a caller can turn into a
-    finding."""
-    result = subprocess.run(
-        ["git", "show", f"{ref}:{rel_path}"],
+    finding.
+
+    Absence is decided by the tree, never by a failed read: `git ls-tree`
+    with no entry for the path means absent, and None is returned. A ref that
+    does not resolve, a tree or blob that cannot be read, or an entry that is
+    not a file (a directory or a gitlink) raises `GitError`, so no caller can
+    mistake an unreadable file for one that is not there."""
+    entry = _tree_entry(repo_root, ref, rel_path)
+    if entry is None:
+        return None
+    if len(entry) != 3 or entry[1] != "blob":
+        raise GitError(f"{rel_path} at {ref} is a {entry[1] if len(entry) > 1 else 'malformed'} entry, not a file")
+    blob = subprocess.run(
+        ["git", "cat-file", "blob", entry[2]],
         cwd=repo_root,
         capture_output=True,
         text=False,
         check=False,
     )
-    if result.returncode != 0:
-        return None
-    return result.stdout
+    if blob.returncode != 0:
+        raise GitError(
+            f"could not read {rel_path} at {ref}: "
+            + (blob.stderr.decode("utf-8", "replace").strip() or f"git cat-file exited {blob.returncode}")
+        )
+    return blob.stdout
 
 
 @dataclass(frozen=True)
@@ -391,19 +462,13 @@ def read_json_at(repo_root: Path, ref: str, rel_path: str) -> object | None:
 def path_exists_at(repo_root: Path, ref: str, rel_path: str) -> bool:
     """True if rel_path exists as a blob (a file, not a directory) at ref.
 
-    A cheap existence check via `git cat-file -e`, used where a caller needs
-    to know whether a SPECIFIC FILE is present -- as opposed to
-    `list_tree_at`, which lists whatever is one level inside a directory
-    regardless of what it is.
+    Read from the tree entry, used where a caller needs to know whether a
+    SPECIFIC FILE is present -- as opposed to `list_tree_at`, which lists
+    whatever is one level inside a directory regardless of what it is. A ref or
+    tree that cannot be read raises `GitError`; it is never an absent file.
     """
-    result = subprocess.run(
-        ["git", "cat-file", "-e", f"{ref}:{rel_path}"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return result.returncode == 0
+    entry = _tree_entry(repo_root, ref, rel_path)
+    return entry is not None and len(entry) == 3 and entry[1] == "blob"
 
 
 def list_tree_at(repo_root: Path, ref: str, rel_dir: str) -> list[str]:
@@ -411,23 +476,20 @@ def list_tree_at(repo_root: Path, ref: str, rel_dir: str) -> list[str]:
 
     Empty list if the directory does not exist at ref -- `git ls-tree` exits 0
     with no output in that case, which is exactly the "not there" signal this
-    needs (no separate not-found branch).
+    needs (no separate not-found branch). A failed listing raises `GitError`.
     """
     result = subprocess.run(
-        ["git", "ls-tree", "--name-only", ref, f"{rel_dir}/"],
+        ["git", "ls-tree", "-z", "--name-only", ref, f"{rel_dir}/"],
         cwd=repo_root,
         capture_output=True,
-        text=True,
         check=False,
     )
     if result.returncode != 0:
-        return []
+        raise GitError(f"could not list {rel_dir}/ at {ref}: " + result.stderr.decode("utf-8", "replace").strip())
     names = []
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        names.append(PurePosixPath(line).name)
+    for entry in result.stdout.split(b"\0"):
+        if entry:
+            names.append(PurePosixPath(entry.decode("utf-8", "replace")).name)
     return names
 
 
@@ -468,30 +530,29 @@ def list_tracked_entries_at(repo_root: Path, ref: str, rel_dir: str) -> list[tup
 
     **Read the type from here, not from a read failure.** A caller that
     needs to tell a gitlink apart from an ordinary file must not infer it
-    from `read_bytes_at` (`git show <ref>:<path>`) failing: when a
-    gitlink's target commit happens to be resolvable in the SUPERPROJECT's
-    own object store (a submodule commit that was fetched, or history
-    vendored some other way -- verified empirically, not assumed), `git
-    show` SUCCEEDS and prints that commit's own log entry and diff as if it
-    were the path's content, which decodes as perfectly valid UTF-8 text
-    and would be scanned as prose. A read failure is evidence of a path
-    that is unreadable or absent; it is not evidence of a gitlink. The type
+    from a read failure: when a gitlink's target commit happens to be
+    resolvable in the SUPERPROJECT's own object store (a submodule commit
+    that was fetched, or history vendored some other way -- verified
+    empirically, not assumed), `git show <ref>:<path>` SUCCEEDS and prints
+    that commit's own log entry and diff as if it were the path's content,
+    which decodes as perfectly valid UTF-8 text and would be scanned as
+    prose. (`read_bytes_at` refuses any entry that is not a file, so it
+    never does this.) A read failure is not evidence of a gitlink. The type
     (and, for a symlink, the MODE) recorded in the tree entry itself is the
     only correct signal, which is why this exists as its own function
     rather than a flag on `list_tracked_files_at`.
     """
     result = subprocess.run(
-        ["git", "ls-tree", "-r", ref, f"{rel_dir}/"],
+        ["git", "ls-tree", "-r", "-z", ref, f"{rel_dir}/"],
         cwd=repo_root,
         capture_output=True,
-        text=True,
         check=False,
     )
     if result.returncode != 0:
-        return []
+        raise GitError(f"could not list {rel_dir}/ at {ref}: " + result.stderr.decode("utf-8", "replace").strip())
     entries: list[tuple[str, str]] = []
-    for line in result.stdout.splitlines():
-        line = line.strip("\n")
+    for raw in result.stdout.split(b"\0"):
+        line = raw.decode("utf-8", "replace")
         if not line:
             continue
         meta, sep, path = line.partition("\t")
@@ -519,7 +580,7 @@ def list_tracked_files_at(repo_root: Path, ref: str, rel_dir: str) -> list[str]:
 # semver
 # ---------------------------------------------------------------------------
 
-_SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+_SEMVER_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
 @dataclass(frozen=True, order=True)
@@ -539,7 +600,9 @@ class Semver:
         purposes here -- it may be a perfectly valid semver string, just not
         one this guard accepts as a release version.
         """
-        match = _SEMVER_RE.match(text.strip())
+        # No whitespace is stripped: a manifest declaring "0.1.0 " declares no
+        # version this repository releases.
+        match = _SEMVER_RE.fullmatch(text)
         if not match:
             raise ValueError(f"{text!r} is not a strict MAJOR.MINOR.PATCH semver")
         return cls(int(match.group(1)), int(match.group(2)), int(match.group(3)))
@@ -629,7 +692,8 @@ class CommitInfo:
 
 
 def commit_required_level(commit: CommitInfo) -> ReleaseLevel | None:
-    """The release level ONE commit demands, epoch-independent.
+    """The release level ONE commit that touches the installed surface
+    demands, epoch-independent.
 
     Returns None for a marked commit: whether that is MINOR or MAJOR depends
     on the base version's epoch (pre- or post-1.0.0), which this function
@@ -639,27 +703,21 @@ def commit_required_level(commit: CommitInfo) -> ReleaseLevel | None:
     lowered to a patch because it is a fix. Checked before the type switch
     below.
 
-    `revert` gets no bump by itself -- a revert is a change to the
-    repository, not an announcement to a user; what a user needs is the
-    *next* release to describe the resulting state -- unless it itself
-    carries a breaking marker, in which case the marker (checked first)
-    already wins. Whether an *unreleased* commit's revert cancels out of a
-    release calculation entirely is a release-manager judgement about which
-    commits belong in the examined range at all, not something this
-    per-commit classifier can decide from one commit in isolation; this
-    function assumes the caller has already decided which commits are in
-    range.
+    `feat` is minor. Every other type is patch, `docs`, `refactor` and a
+    surviving `revert` included: this function is only asked about commits
+    that change the installed tree, and a change to the installed tree is a
+    change users receive. That narrows the portfolio's own map, which
+    releases nothing for those types, for this repository. A commit outside
+    the installed surface releases nothing whatever its type, which is
+    decided before a commit reaches this function (`unit_surface_commits`).
+    Whether a revert cancels the commit it names is decided by
+    `cancellation_pairs`, again before this function is asked.
     """
     if commit.is_marked_breaking:
         return None
-    ctype = commit.commit_type
-    if ctype in ("fix", "perf"):
-        return ReleaseLevel.PATCH
-    if ctype == "feat":
+    if commit.commit_type == "feat":
         return ReleaseLevel.MINOR
-    # revert, docs, style, refactor, test, build, ci, chore, and anything
-    # else unrecognised: no release.
-    return ReleaseLevel.NONE
+    return ReleaseLevel.PATCH
 
 
 def resolve_marked_level(base_major: int) -> ReleaseLevel:
@@ -723,32 +781,44 @@ def commits_in_range(repo_root: Path, range_spec: str) -> list[CommitInfo]:
 def changed_paths(repo_root: Path, sha: str) -> list[str]:
     """Paths this commit's diff touches, relative to repo root, POSIX form."""
     out = subprocess.run(
-        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", sha],
+        ["git", "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", sha],
         cwd=repo_root,
         capture_output=True,
-        text=True,
         check=False,
     )
     if out.returncode != 0:
-        raise GitError(out.stderr.strip() or f"git diff-tree {sha} failed")
-    return [line for line in out.stdout.splitlines() if line.strip()]
+        raise GitError(out.stderr.decode("utf-8", "replace").strip() or f"git diff-tree {sha} failed")
+    return [entry.decode("utf-8", "replace") for entry in out.stdout.split(b"\0") if entry]
 
 
-def _marketplace_entry(manifest: object, unit_rel: str) -> dict | None:
+def _marketplace_entries(manifest: object, unit_rel: str) -> list[dict]:
+    """EVERY entry of the manifest's `plugins` array that resolves to the unit."""
     if not isinstance(manifest, dict):
-        return None
+        return []
     plugins = manifest.get("plugins", [])
     if not isinstance(plugins, list):
-        return None
+        return []
     wanted = unit_rel if unit_rel.startswith("./") else f"./{unit_rel}"
+    found = []
     for entry in plugins:
         if not isinstance(entry, dict):
             continue
         source = entry.get("source", "")
+        if not isinstance(source, str):
+            continue
         normalised = source if source.startswith("./") else f"./{source}"
         if normalised.rstrip("/") == wanted.rstrip("/"):
-            return entry
-    return None
+            found.append(entry)
+    return found
+
+
+def _marketplace_entry(manifest: object, unit_rel: str) -> dict | None:
+    """The unit's entry, or None. A manifest with more than one is refused by
+    `marketplace_manifest_findings`; here the first stands in, and every
+    comparison of the surface uses `_marketplace_entries`, so a second entry
+    changes the surface."""
+    entries = _marketplace_entries(manifest, unit_rel)
+    return entries[0] if entries else None
 
 
 def _shared_marketplace_fields(manifest: object) -> dict:
@@ -783,17 +853,71 @@ def marketplace_manifest_findings(repo_root: Path, head_ref: str, unit_rel: str)
         return [result.error]
     if not isinstance(result.value, dict):
         kind = (
-            "absent or unreadable"
+            "absent"
             if result.value is None
             else f"a {type(result.value).__name__}, not an object"
         )
         return [f"{MARKETPLACE_REL} at {head_ref}: is {kind}."]
-    if _marketplace_entry(result.value, unit_rel) is None:
+    entries = _marketplace_entries(result.value, unit_rel)
+    if not entries:
         return [
             f"{MARKETPLACE_REL} at {head_ref}: no entry resolves for {unit_rel!r} in the "
             "`plugins` array."
         ]
-    return []
+    if len(entries) > 1:
+        return [
+            f"{MARKETPLACE_REL} at {head_ref}: {len(entries)} entries resolve for {unit_rel!r} in "
+            "the `plugins` array; exactly one is required."
+        ]
+    findings: list[str] = []
+    plugins = result.value.get("plugins")
+    names: dict[str, int] = {}
+    sources: dict[str, int] = {}
+    for entry in plugins if isinstance(plugins, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("name"), str):
+            names[entry["name"]] = names.get(entry["name"], 0) + 1
+        source = entry.get("source")
+        if isinstance(source, str):
+            key = (source if source.startswith("./") else f"./{source}").rstrip("/")
+            sources[key] = sources.get(key, 0) + 1
+    findings += [
+        f"{MARKETPLACE_REL} at {head_ref}: {count} entries are named {name!r}, whatever their source; "
+        "a plugin name resolves to one entry"
+        for name, count in names.items()
+        if count > 1
+    ]
+    findings += [
+        f"{MARKETPLACE_REL} at {head_ref}: {count} entries share the source {source!r}"
+        for source, count in sources.items()
+        if count > 1
+    ]
+    return findings
+
+
+def identity_findings(repo_root: Path, ref: str, unit_rel: str) -> list[str]:
+    """The only release is `engrava`: the unit's plugin manifest and its
+    marketplace entry must both be named exactly that. Checked at the release
+    check and in the version guard, so a consistently renamed first bundle is
+    refused before it reaches `main`, not by the tag step after."""
+    findings: list[str] = []
+    name = read_plugin_name_at(repo_root, ref, unit_rel)
+    if name != RELEASE_NAME:
+        findings.append(f"{unit_rel}'s plugin manifest is named {name!r} at {ref}; the only release is {RELEASE_NAME!r}")
+    entry = _marketplace_entry(read_json_at(repo_root, ref, MARKETPLACE_REL), unit_rel)
+    if entry is None or entry.get("name") != RELEASE_NAME:
+        findings.append(
+            f"{unit_rel}'s marketplace entry is named {entry.get('name') if entry else None!r} at {ref}; the only release is {RELEASE_NAME!r}"
+        )
+    return findings
+
+
+def _parent_or_empty_tree(repo_root: Path, sha: str) -> str:
+    """The commit's first parent, or the empty tree for a root commit, so the
+    state before a root commit reads as "nothing there", not as an error."""
+    parents = run_git(repo_root, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+    return parents[0] if parents else run_git(repo_root, "hash-object", "-t", "tree", "/dev/null")
 
 
 def unit_surface_commits(
@@ -814,16 +938,28 @@ def unit_surface_commits(
         paths = changed_paths(repo_root, commit.sha)
         touches_unit_dir = any(path.startswith(prefix) for path in paths)
         touches_marketplace = MARKETPLACE_REL in paths
+        touches_attributes = any(_is_attributes_file(path) for path in paths)
 
         include = touches_unit_dir
+        parent = _parent_or_empty_tree(repo_root, commit.sha) if (touches_marketplace or touches_attributes) else ""
+        if touches_attributes and not include:
+            # A `.gitattributes` anywhere counts only for what git then applies
+            # to an installed file.
+            include = bool(attribute_differences(repo_root, parent, commit.sha, unit_rel))
         if touches_marketplace and not include:
-            old_manifest = read_json_at(repo_root, f"{commit.sha}^", MARKETPLACE_REL)
+            before = _entry_of(repo_root, parent, MARKETPLACE_REL)
+            after = _entry_of(repo_root, commit.sha, MARKETPLACE_REL)
+            # An absent manifest, before or after, is a change of the surface.
+            if _entry_mode(before) != _entry_mode(after):
+                include = True
+        if touches_marketplace and not include:
+            old_manifest = read_json_at(repo_root, parent, MARKETPLACE_REL)
             new_manifest = read_json_at(repo_root, commit.sha, MARKETPLACE_REL)
             if _shared_marketplace_fields(old_manifest) != _shared_marketplace_fields(
                 new_manifest
             ):
                 include = True
-            elif _marketplace_entry(old_manifest, unit_rel) != _marketplace_entry(
+            elif _marketplace_entries(old_manifest, unit_rel) != _marketplace_entries(
                 new_manifest, unit_rel
             ):
                 include = True
@@ -834,7 +970,7 @@ def unit_surface_commits(
 
 
 # ---------------------------------------------------------------------------
-# release tag resolution + the pairing rule
+# release tag resolution: one tag per release, `<name>--vX.Y.Z`
 # ---------------------------------------------------------------------------
 
 
@@ -844,24 +980,17 @@ class TagRef:
     version: Semver
 
 
+def release_tag_name(plugin_name: str, version: str) -> str:
+    """The one tag a release carries. The only place that spells it."""
+    return f"{plugin_name}--v{version}"
+
+
 def _list_tags_matching(repo_root: Path, glob_pattern: str) -> list[str]:
     out = run_git(repo_root, "tag", "--list", glob_pattern)
     return [line for line in out.splitlines() if line.strip()]
 
 
-def path_shaped_tags(repo_root: Path, unit_rel: str) -> list[TagRef]:
-    """Every `<unit_rel>/vX.Y.Z` tag that parses, highest semver last."""
-    refs = []
-    for name in _list_tags_matching(repo_root, f"{unit_rel}/v*"):
-        version_text = name[len(unit_rel) + 2 :]  # strip "<unit_rel>/v"
-        try:
-            refs.append(TagRef(name=name, version=Semver.parse(version_text)))
-        except ValueError:
-            continue
-    return sorted(refs, key=lambda ref: ref.version)
-
-
-def name_shaped_tags(repo_root: Path, plugin_name: str) -> list[TagRef]:
+def release_tags(repo_root: Path, plugin_name: str) -> list[TagRef]:
     """Every `<plugin_name>--vX.Y.Z` tag that parses, highest semver last."""
     refs = []
     for name in _list_tags_matching(repo_root, f"{plugin_name}--v*"):
@@ -873,15 +1002,27 @@ def name_shaped_tags(repo_root: Path, plugin_name: str) -> list[TagRef]:
     return sorted(refs, key=lambda ref: ref.version)
 
 
+def mistagged(repo_root: Path, unit_rel: str, tag: "TagRef") -> str | None:
+    """Why the release tag `tag` does not name the version its commit's manifest
+    declares, or None when it does."""
+    tag_commit = peeled_commit(repo_root, tag.name)
+    tag_manifest = read_json_at(repo_root, tag_commit, f"{unit_rel}/{PLUGIN_MANIFEST_REL}")
+    declared = tag_manifest.get("version") if isinstance(tag_manifest, dict) else None
+    if declared == str(tag.version):
+        return None
+    return (
+        f"the release tag {tag.name} is on {tag_commit[:12]}, whose manifest declares {declared!r}, not "
+        f"{tag.version}: a release tag names the version its commit declares. A tag made by hand in this "
+        f"clone is removed with `git tag -d {tag.name}`; then fetch the tags again (git fetch --tags)."
+    )
+
+
 def peeled_commit(repo_root: Path, tag_name: str) -> str:
     """The commit a tag names, whether the tag is annotated or lightweight.
 
     `<tag>^{commit}` peels an annotated tag object down to the commit it
     wraps, and is a no-op on a lightweight tag (which already names a
-    commit). Comparing this, not the two refs directly, is what the pairing
-    rule requires: the host's `claude plugin tag` writes an annotated tag and
-    a plain `git tag` writes a lightweight one, so comparing the ref objects
-    themselves would report a mismatch on a correctly paired release.
+    commit).
     """
     return run_git(repo_root, "rev-parse", f"{tag_name}^{{commit}}")
 
@@ -890,8 +1031,7 @@ def peeled_commit(repo_root: Path, tag_name: str) -> str:
 class BaselineOk:
     version: Semver
     commit: str
-    path_tag: str
-    name_tag: str
+    tag: str
 
 
 @dataclass(frozen=True)
@@ -924,113 +1064,1088 @@ def read_plugin_name_at(repo_root: Path, ref: str, unit_rel: str) -> str | None:
     return str(name) if name is not None else None
 
 
-def resolve_baseline(repo_root: Path, unit_rel: str, head_ref: str) -> BaselineResult:
-    """Resolve the unit's last release tag, enforcing the pairing rule.
+def resolve_baseline(
+    repo_root: Path,
+    unit_rel: str,
+    head_ref: str,
+    exclude_head: bool = False,
+    allow_rename: bool = False,
+    main_ref: str | None = None,
+) -> BaselineResult:
+    """The unit's newest release tag: the highest `<name>--vX.Y.Z` there is.
 
-    A release carries two tags at the same commit: the path-shaped
-    `<unit>/vX.Y.Z` the guards read, and the name-shaped `<name>--vX.Y.Z` the
-    host's dependency resolver reads. This is malformed if either is missing
-    for the release the OTHER claims to be, or if the two disagree about
-    which commit that release is.
+    **The tag namespace is searched under `head_ref`'s OWN plugin name
+    first** -- see the module docstring's narrowing 1 (a plugin is never
+    renamed in place). A release of this unit under ANOTHER name, or a head
+    whose name cannot be read, is a rename: refused with a message naming it,
+    unless `allow_rename` is set, which the bump-state guard uses so that it
+    can report the rename as the finding it is.
 
-    **Both namespaces are resolved as full version maps**, not "take the
-    latest path tag and look for its one name-tag counterpart": the highest
-    version across BOTH namespaces must be the fully-paired one, or this
-    refuses outright. Falling back to an older, valid pair while a NEWER,
-    unpaired tag sits in either namespace would silently treat that older
-    pair as the baseline while an ambiguous, half-finished release goes
-    unnoticed -- exactly the asymmetry that let an unpaired, newer
-    name-shaped tag pass with a stale baseline.
-
-    **The name-shaped namespace is searched under `head_ref`'s OWN name
-    only** -- see the module docstring's narrowing 1 (a plugin is never
-    renamed in place). This function does not go looking for a historical
-    name a release might have been cut under; it requires the plugin's name
-    to be the SAME at the resolved baseline commit as it is at `head_ref`,
-    and refuses, naming the rename, if it is not. A rename is therefore
-    refused here rather than silently resolved under whichever name a past
-    release happened to use -- but only a rename WITHIN this unit's own
-    directory: moving the unit to a new path and resetting its version is
-    not something this function can distinguish from one unit's history
-    ending and a different unit's beginning, and it does not try to.
-
-    **A tag pointing at the exact commit `head_ref` names is excluded**
-    entirely: a baseline is, by definition, a release PRIOR to the one
-    under test. The documented release procedure runs `verify` before
-    cutting either tag, so this exclusion is a no-op there -- but this same
-    function backs a `pre-push` hook that gates the PUSH of tags already cut
-    locally, at which point both of the release-under-test's own tags
-    already exist and would otherwise be found as "the newest pair" and
-    compared against itself.
+    **With `main_ref`, the baseline comes from the base side only:** a tag
+    counts when its commit is on the first-parent line of `main_ref`, whatever
+    `head_ref` points at. A tag on the commit the head points at therefore
+    still is the baseline: a branch cut from a tagged commit is judged against
+    that release. (`exclude_head` is for a caller that audits a tagged commit
+    itself.)
     """
     head_commit = run_git(repo_root, "rev-parse", f"{head_ref}^{{commit}}")
     head_name = read_plugin_name_at(repo_root, head_ref, unit_rel)
 
-    path_tags: dict[Semver, TagRef] = {}
-    for tag in path_shaped_tags(repo_root, unit_rel):
-        if peeled_commit(repo_root, tag.name) == head_commit:
-            continue
-        path_tags[tag.version] = tag
+    on_main_line: set[str] | None = None
+    if main_ref is not None:
+        on_main_line = set(run_git(repo_root, "rev-list", "--first-parent", main_ref).split())
 
-    name_tags: dict[Semver, TagRef] = {}
-    if head_name:
-        for tag in name_shaped_tags(repo_root, head_name):
-            if peeled_commit(repo_root, tag.name) == head_commit:
+    def usable(tag_name: str) -> bool:
+        commit = peeled_commit(repo_root, tag_name)
+        if exclude_head and commit == head_commit:
+            return False
+        return on_main_line is None or commit in on_main_line
+
+    tags = [t for t in release_tags(repo_root, head_name) if usable(t.name)] if head_name else []
+    # A release tag names the version its commit declares. One that does not (a
+    # mistaken local tag) is refused wherever it is found, never used to size.
+    for tag in tags:
+        problem = mistagged(repo_root, unit_rel, tag)
+        if problem is not None:
+            return BaselineError(problem)
+    if tags:
+        newest = tags[-1]
+        baseline_commit = peeled_commit(repo_root, newest.name)
+        baseline_name = read_plugin_name_at(repo_root, baseline_commit, unit_rel)
+        if baseline_name == head_name:
+            return BaselineOk(version=newest.version, commit=baseline_commit, tag=newest.name)
+        renamed_from = newest
+    else:
+        # No release under this name. A release of the same unit under
+        # ANOTHER name is a rename; it must not read as "no release yet".
+        others: list[TagRef] = []
+        for other in _list_tags_matching(repo_root, "*--v*"):
+            shape = classify_release_tag(other)
+            if shape is None or shape.name == head_name or not usable(other):
                 continue
-            name_tags[tag.version] = tag
+            other_commit = peeled_commit(repo_root, other)
+            if read_plugin_name_at(repo_root, other_commit, unit_rel) == shape.name:
+                others.append(TagRef(name=other, version=Semver.parse(shape.version_text)))
+        if not others:
+            return BaselineNone()
+        renamed_from = max(others, key=lambda ref: ref.version)
+        baseline_commit = peeled_commit(repo_root, renamed_from.name)
+        baseline_name = read_plugin_name_at(repo_root, baseline_commit, unit_rel)
 
-    if not path_tags and not name_tags:
-        return BaselineNone()
-
-    top = max(set(path_tags) | set(name_tags))
-    path_tag = path_tags.get(top)
-    name_tag = name_tags.get(top)
-
-    if path_tag is None:
-        assert name_tag is not None
-        return BaselineError(
-            f"{name_tag.name} exists with no matching {unit_rel}/v{top} tag. A release must cut "
-            "both the path-shaped tag this repository's guards read and the name-shaped tag the "
-            "host's dependency resolver reads."
-        )
-
-    baseline_commit = peeled_commit(repo_root, path_tag.name)
-    baseline_name = read_plugin_name_at(repo_root, baseline_commit, unit_rel)
-    if baseline_name != head_name:
-        return BaselineError(
-            f"{unit_rel}'s plugin name at its last release ({path_tag.name}) was "
-            f"{baseline_name!r}; it is {head_name!r} at {head_ref}. Renaming a plugin bundle IN "
-            "PLACE (same unit directory, new declared name) is not a supported release path -- "
-            "it changes install coordinates and forces every user to reinstall. Handle a rename "
-            "as a deliberate, separate operation; this guard does not resolve a release baseline "
-            "across one. This refuses a rename within this unit's own release line only -- moving "
-            "the unit to a new directory and resetting its version is not something this check "
-            "can see; it reads as an unrelated unit's first release, not a rename."
-        )
-
-    if name_tag is None:
-        return BaselineError(
-            f"{path_tag.name} exists with no matching {head_name}--v{top} tag. This is "
-            "the state reached by running `claude plugin tag` on its own -- it writes only the "
-            "name-shaped tag. Cut the path-shaped tag at the same commit before this counts as "
-            "a release."
-        )
-
-    name_commit = peeled_commit(repo_root, name_tag.name)
-    if baseline_commit != name_commit:
-        return BaselineError(
-            f"{path_tag.name} and {name_tag.name} point at different commits "
-            f"({baseline_commit} vs {name_commit}). The two tags a release cuts must name the "
-            "same release; a divergent pair means the two namespaces disagree about what was "
-            "released."
-        )
-
-    return BaselineOk(
-        version=top,
-        commit=baseline_commit,
-        path_tag=path_tag.name,
-        name_tag=name_tag.name,
+    if allow_rename:
+        return BaselineOk(version=renamed_from.version, commit=baseline_commit, tag=renamed_from.name)
+    return BaselineError(
+        f"{unit_rel}'s plugin name at its last release ({renamed_from.name}) was "
+        f"{baseline_name!r}; it is {head_name!r} at {head_ref}. Renaming a plugin bundle IN "
+        "PLACE (same unit directory, new declared name) is not a supported release path -- "
+        "it changes install coordinates and forces every user to reinstall. Handle a rename "
+        "as a deliberate, separate operation; this guard does not resolve a release baseline "
+        "across one. This refuses a rename within this unit's own release line only -- moving "
+        "the unit to a new directory and resetting its version is not something this check "
+        "can see; it reads as an unrelated unit's first release, not a rename."
     )
+
+
+# ---------------------------------------------------------------------------
+# the classifier -- the ONE place a release's size is computed.
+#
+# The release-version guard, the bump-state guard, `release_prepare.py` and
+# the release pull-request check all call `classify_release`, so they cannot
+# disagree about a size. It works over the staging branch's own commits since
+# `main`, against the unit's newest release tag, in this order:
+#
+#   1. NET-ZERO FIRST. If the installed surface (the unit's directory, and in
+#      the marketplace manifest its shared fields and this unit's entry, as
+#      decoded JSON) has no net change since that tag, there is no release,
+#      whatever the commits say.
+#   2. REVERTS CANCEL PAIRWISE. A `revert:` commit cancels the commit whose
+#      full hash its body names, if that commit is in the range and has not
+#      itself been cancelled. Reverts are taken NEWEST FIRST, so a revert that
+#      is later reverted forms its own pair and the original commit stands.
+#      A revert whose body does not name a commit in the one form, or whose
+#      named hash is not an ancestor of it (a rebase rewrote the reverted
+#      commit), is refused (`stale_revert_problems`): it must be made again. A pair cancels only once git's own revert merge proves the revert the
+#      exact inverse of its commit (`unproven_revert_problems`); a revert that
+#      fails the proof refuses the classification, so preparation, the
+#      bump-state and release-version guards, the pre-push hook and the release
+#      check all refuse it alike.
+#   3. SIZE. Of the commits that remain and touch the installed surface, a
+#      breaking marker is minor below 1.0.0 and major from it, `feat` is
+#      minor, and every other type, `docs` and a surviving `revert` included,
+#      is patch: a change to the installed tree is a change users receive.
+#
+# `chore(release)` commits and commits outside the installed surface count
+# for nothing. The staging branch is linear and holds squash commits only, so
+# every commit read here is final.
+# ---------------------------------------------------------------------------
+
+NO_RELEASE_TYPES = ("ci", "docs", "chore", "test", "build", "refactor", "style")
+
+RELEASE_BRANCH_RE = re.compile(r"^release/engrava-v[0-9]+\.[0-9]+\.[0-9]+$")
+RELEASE_COMMIT_RE = re.compile(r"^chore\(release\): ([0-9]+\.[0-9]+\.[0-9]+)$")
+_REVERT_BODY_RE = re.compile(r"(?m)^This reverts commit ([0-9a-f]{40})\.$")
+_ZERO_OBJECT = "0" * 40
+
+
+def is_release_commit(commit: CommitInfo) -> bool:
+    """Whether the HEADER says `chore(release): X.Y.Z`. That says nothing about
+    what the commit changes: see `prepare_commit_findings`."""
+    return RELEASE_COMMIT_RE.match(commit.header) is not None
+
+
+def prepare_commit_findings(repo_root: Path, sha: str, unit_rel: str) -> list[str]:
+    """Every way a commit that says `chore(release): X.Y.Z` is NOT the commit
+    `release_prepare.py` makes. That commit has one parent and changes nothing
+    but the `version` member of the unit's `plugin.json` (to X.Y.Z) and the
+    unit's CHANGELOG; it may change neither of them (an empty commit). Empty
+    for a commit of exactly that shape. A commit that is release-shaped in its
+    header only is classified like any other commit: it counts, and it never
+    stands in for the release."""
+    subject = run_git(repo_root, "log", "-1", "--format=%s", sha)
+    match = RELEASE_COMMIT_RE.match(subject)
+    if match is None:
+        return [f"{sha[:12]} does not say chore(release): X.Y.Z"]
+    findings: list[str] = []
+    parents = run_git(repo_root, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+    if len(parents) != 1:
+        return [f"{sha[:12]} has {len(parents)} parents; a release commit has exactly one"]
+    manifest_rel = f"{unit_rel}/{PLUGIN_MANIFEST_REL}"
+    changelog_rel = f"{unit_rel}/CHANGELOG.md"
+    paths = changed_paths(repo_root, sha)
+    other = sorted(set(paths) - {manifest_rel, changelog_rel})
+    if other:
+        findings.append(
+            f"{sha[:12]} says chore(release) but changes more than the version and the CHANGELOG: "
+            f"{', '.join(other[:5])}"
+        )
+    if manifest_rel in paths:
+        old = read_json_at(repo_root, parents[0], manifest_rel)
+        new = read_json_at(repo_root, sha, manifest_rel)
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            findings.append(f"{sha[:12]} changes {manifest_rel} to or from something that is not a JSON object")
+        else:
+            if new.get("version") != match.group(1):
+                findings.append(f"{sha[:12]} says {match.group(1)} but the manifest declares {new.get('version')!r}")
+            if {k: v for k, v in old.items() if k != "version"} != {k: v for k, v in new.items() if k != "version"}:
+                findings.append(f"{sha[:12]} changes {manifest_rel} beyond its version member")
+        old_mode, new_mode = file_mode_at(repo_root, parents[0], manifest_rel), file_mode_at(repo_root, sha, manifest_rel)
+        if old_mode != new_mode:
+            findings.append(f"{sha[:12]} changes the file mode of {manifest_rel} ({old_mode} to {new_mode}), not only its version")
+    return findings
+
+
+def reverted_hash(commit: CommitInfo) -> str | None:
+    """The full hash a `revert:` commit's body names, or None."""
+    match = _REVERT_BODY_RE.search(commit.body)
+    return match.group(1) if match else None
+
+
+_FULL_MAIN_REFS = {"origin/main": "refs/remotes/origin/main", "main": "refs/heads/main"}
+
+
+def resolve_main_ref(repo_root: Path, explicit: str | None = None) -> str:
+    """The full ref of the base: `explicit` if given, else
+    `refs/remotes/origin/main` if it exists, else `refs/heads/main`.
+
+    The abbreviations `origin/main` and `main` are never passed on: git resolves
+    an abbreviation by trying `refs/tags/` before `refs/remotes/` and
+    `refs/heads/`, so an ordinary tag named `origin/main` would stand in for the
+    base, and every check built on it (ancestry, the baseline tag search, the
+    manifest comparison, the version floor) would agree with each other about
+    the wrong commit. An explicit `origin/main` or `main` whose full ref does not
+    exist is refused, never passed on as the abbreviation. An explicit full ref
+    or a SHA is used as given once it resolves to a commit; one that does not
+    is refused."""
+    def exists(ref: str) -> bool:
+        return subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            cwd=repo_root, capture_output=True, check=False,
+        ).returncode == 0
+
+    if explicit:
+        full = _FULL_MAIN_REFS.get(explicit)
+        if full is None:
+            if not exists(explicit):
+                raise GitError(f"the base '{explicit}' does not resolve to a commit")
+            return explicit
+        if not exists(full):
+            raise GitError(
+                f"{full} does not exist, so the base '{explicit}' cannot be resolved; the abbreviation is never "
+                "used in its place (a tag of that name would stand in for it). Fetch it, or pass a full ref or a SHA."
+            )
+        return full
+    for candidate in ("refs/remotes/origin/main", "refs/heads/main"):
+        if exists(candidate):
+            return candidate
+    raise GitError("neither refs/remotes/origin/main nor refs/heads/main exists; pass --main-ref")
+
+
+def _tree_id(repo_root: Path, ref: str, rel_path: str) -> str | None:
+    """The object id of `rel_path` at `ref`, or None when the path is absent. A
+    ref that does not resolve is an error, never an absent path."""
+    run_git(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}")
+    probe = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{ref}:{rel_path}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return probe.stdout.strip() if probe.returncode == 0 else None
+
+
+def _entry_of(repo_root: Path, ref: str, rel_path: str) -> str | None:
+    """`<mode> <object>` of one path at a ref, or None: a changed mode with an
+    unchanged blob is a change. A ref git cannot read is an error, never an
+    absent path."""
+    probe = subprocess.run(
+        ["git", "ls-tree", ref, "--", rel_path], cwd=repo_root, capture_output=True, text=True, check=False
+    )
+    if probe.returncode != 0:
+        raise GitError(probe.stderr.strip() or f"git ls-tree {ref} -- {rel_path} failed")
+    out = probe.stdout.strip()
+    if not out:
+        return None
+    meta, _, _ = out.partition("\t")
+    mode, _, rest = meta.partition(" ")
+    return f"{mode} {rest.split()[-1]}"
+
+
+def _entry_mode(entry: str | None) -> str | None:
+    """The mode of an `_entry_of` result, or None for an absent path."""
+    return entry.split()[0] if entry else None
+
+
+def _is_attributes_file(path: str) -> bool:
+    return path.rpartition("/")[2] == ".gitattributes"
+
+
+def surface_files(repo_root: Path, ref: str, unit_rel: str) -> list[str]:
+    """Every file of the installed surface at ref: each tracked path inside the
+    unit, and the marketplace manifest when it is there. A tree that cannot be
+    listed is an error, never an empty surface."""
+    listing = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", "--name-only", f"{ref}^{{tree}}", "--", f"{unit_rel}/", MARKETPLACE_REL],
+        cwd=repo_root, capture_output=True, check=False, env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"},
+    )
+    if listing.returncode != 0:
+        raise GitError(f"could not list the installed surface at {ref}: " + listing.stderr.decode("utf-8", "replace").strip())
+    return [raw.decode("utf-8", "surrogateescape") for raw in listing.stdout.split(b"\0") if raw]
+
+
+@contextlib.contextmanager
+def _tracked_attributes_only(repo_root: Path) -> Iterator[tuple[str, dict[str, str]]]:
+    """A throwaway bare repository that borrows this one's objects (through
+    `objects/info/alternates`) and reads no configuration but its own: HOME and
+    XDG_CONFIG_HOME point at empty directories, the global and system files are
+    off, every GIT_* variable of the caller is dropped, `core.attributesFile`
+    names an empty file and its `info/attributes` does not exist. `git
+    check-attr --source` run there sees the attributes the tracked
+    `.gitattributes` files set and nothing else: no personal attributes file
+    (`core.attributesFile`, `$XDG_CONFIG_HOME/git/attributes`,
+    `~/.config/git/attributes`), no system one (GIT_ATTR_NOSYSTEM) and no
+    clone-local `$GIT_DIR/info/attributes`."""
+    objects = Path(run_git(repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir")) / "objects"
+    with tempfile.TemporaryDirectory(prefix="attributes-") as tmp:
+        home, xdg, git_dir = Path(tmp) / "home", Path(tmp) / "xdg", Path(tmp) / "repo.git"
+        home.mkdir()
+        xdg.mkdir()
+        env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        env.update(HOME=str(home), XDG_CONFIG_HOME=str(xdg), GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_SYSTEM=os.devnull, GIT_ATTR_NOSYSTEM="1", GIT_NO_REPLACE_OBJECTS="1")
+        made = subprocess.run(["git", "init", "-q", "--bare", str(git_dir)], capture_output=True, text=True, check=False, env=env)
+        if made.returncode != 0:
+            raise GitError("a scratch repository for reading the tracked attributes could not be made: " + made.stderr.strip())
+        (git_dir / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        (git_dir / "objects" / "info" / "alternates").write_text(f"{objects}\n")
+        (git_dir / "empty-attributes").write_text("")
+        (git_dir / "info" / "attributes").unlink(missing_ok=True)
+        yield str(git_dir), env
+
+
+def surface_attributes(repo_root: Path, ref: str, unit_rel: str) -> dict[str, tuple[tuple[str, str], ...]]:
+    """The attributes git applies, at ref, to each file of the installed surface
+    (`surface_files`), as git itself reports them: `git check-attr -a
+    --source=<ref>`, which reads every `.gitattributes` of that revision and
+    none of the working tree, run where no personal or clone-local attributes
+    file can add to it (`_tracked_attributes_only`). A `.gitattributes` that reaches no installed file,
+    or an edit that changes nothing git applies (a comment), leaves this the
+    same. A git that cannot report them (one older than 2.40 has no
+    `--source`) is an error, never an empty answer."""
+    paths = surface_files(repo_root, ref, unit_rel)
+    if not paths:
+        return {}
+    commit = run_git(repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    with _tracked_attributes_only(repo_root) as (git_dir, env):
+        report = subprocess.run(
+            ["git", f"--git-dir={git_dir}", "-c", f"core.attributesFile={git_dir}/empty-attributes",
+             "check-attr", "-a", "-z", "--stdin", f"--source={commit}"],
+            cwd=git_dir, input=b"".join(path.encode("utf-8", "surrogateescape") + b"\0" for path in paths),
+            capture_output=True, check=False, env=env,
+        )
+    if report.returncode != 0:
+        raise GitError(
+            f"git cannot report the attributes of the installed surface at {ref}: "
+            + (report.stderr.decode("utf-8", "replace").strip() or f"git check-attr exited {report.returncode}")
+        )
+    fields = report.stdout.split(b"\0")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    if len(fields) % 3:
+        raise GitError(f"git check-attr gave an output this cannot read at {ref}")
+    found: dict[str, list[tuple[str, str]]] = {path: [] for path in paths}
+    for i in range(0, len(fields), 3):
+        path, attribute, value = (field.decode("utf-8", "surrogateescape") for field in fields[i : i + 3])
+        found.setdefault(path, []).append((attribute, value))
+    return {path: tuple(sorted(pairs)) for path, pairs in found.items()}
+
+
+def attribute_differences(repo_root: Path, ref_a: str, ref_b: str, unit_rel: str) -> list[str]:
+    """The installed files whose attributes differ between the two refs."""
+    before, after = surface_attributes(repo_root, ref_a, unit_rel), surface_attributes(repo_root, ref_b, unit_rel)
+    return sorted(path for path in set(before) & set(after) if before[path] != after[path])
+
+
+def surface_differs(repo_root: Path, ref_a: str, ref_b: str, unit_rel: str) -> bool:
+    """True if the installed surface differs between two refs: the unit's own
+    directory byte for byte, modes included (compared as git tree ids); in the
+    marketplace manifest its presence, its file mode, the decoded shared fields
+    or the decoded entries of this unit; or the attributes git applies to any of
+    those files (`surface_attributes`)."""
+    if _tree_id(repo_root, ref_a, unit_rel) != _tree_id(repo_root, ref_b, unit_rel):
+        return True
+    if attribute_differences(repo_root, ref_a, ref_b, unit_rel):
+        return True
+    if _entry_mode(_entry_of(repo_root, ref_a, MARKETPLACE_REL)) != _entry_mode(_entry_of(repo_root, ref_b, MARKETPLACE_REL)):
+        return True
+    old = read_json_at(repo_root, ref_a, MARKETPLACE_REL)
+    new = read_json_at(repo_root, ref_b, MARKETPLACE_REL)
+    if _shared_marketplace_fields(old) != _shared_marketplace_fields(new):
+        return True
+    return _marketplace_entries(old, unit_rel) != _marketplace_entries(new, unit_rel)
+
+
+def cancellation_pairs(commits: list[CommitInfo]) -> list[tuple[CommitInfo, CommitInfo]]:
+    """`(revert, reverted)` pairs, over `commits` given oldest first.
+
+    A `revert:` commit cancels the commit its body names if that commit is in
+    `commits` and has not itself been cancelled. Taken newest first, so that
+    in `F, revert F, revert (revert F)` the second revert pairs with the first
+    and `F` stands.
+    """
+    by_sha = {commit.sha: commit for commit in commits}
+    cancelled: set[str] = set()
+    pairs: list[tuple[CommitInfo, CommitInfo]] = []
+    for commit in reversed(commits):
+        if commit.commit_type != "revert" or commit.sha in cancelled:
+            continue
+        target = reverted_hash(commit)
+        if target is None or target == commit.sha:
+            continue
+        original = by_sha.get(target)
+        if original is None or original.sha in cancelled:
+            continue
+        cancelled.update((commit.sha, original.sha))
+        pairs.append((commit, original))
+    return pairs[::-1]
+
+
+def surviving_surface_commits(
+    repo_root: Path, commits: list[CommitInfo], unit_rel: str
+) -> tuple[list[CommitInfo], list[tuple[CommitInfo, CommitInfo]]]:
+    """The commits that survive revert cancellation and touch the unit's
+    surface, and the cancelled pairs. `chore(release)` commits are dropped
+    first: they count for nothing."""
+    counted = [
+        commit
+        for commit in commits
+        if not (is_release_commit(commit) and not prepare_commit_findings(repo_root, commit.sha, unit_rel))
+    ]
+    pairs = cancellation_pairs(counted)
+    cancelled = {commit.sha for pair in pairs for commit in pair}
+    remaining = [commit for commit in counted if commit.sha not in cancelled]
+    return unit_surface_commits(repo_root, remaining, unit_rel), pairs
+
+
+def stale_revert_problems(repo_root: Path, commits: list[CommitInfo] | tuple) -> list[str]:
+    """A problem for each `revert:` commit that does not name, in the one form,
+    a commit that is its ancestor. A body without a line exactly `This reverts
+    commit <full hash>.` (a stray or missing period, a short hash, extra text)
+    names nothing the classifier can pair, and the revert would be counted as
+    an ordinary change. A rebase that rewrote the reverted commit leaves the
+    revert naming a commit the branch no longer holds; left standing, both would
+    count and size the release wrongly. Either is refused, and the revert is
+    made again."""
+    problems = []
+    for commit in commits:
+        if commit.commit_type != "revert":
+            continue
+        target = reverted_hash(commit)
+        if target is None:
+            problems.append(
+                f"{commit.sha[:12]} ({commit.header!r}) is a revert whose body has no line exactly 'This reverts "
+                "commit <full 40-character hash>.', so what it reverts cannot be read and the release cannot be "
+                "sized. Make the revert again (git revert) and keep that line as git writes it"
+            )
+            continue
+        if target == commit.sha or _is_ancestor(repo_root, target, commit.sha):
+            continue
+        problems.append(
+            f"{commit.sha[:12]} ({commit.header!r}) says it reverts {target[:12]}, which is not an ancestor of it "
+            "(a rebase rewrote the reverted commit?), so it cancels nothing and the release cannot be sized. Make "
+            "the revert again (git revert) on the commit as it now stands"
+        )
+    return problems
+
+
+def unproven_revert_problems(repo_root: Path, pairs: list[tuple[CommitInfo, CommitInfo]] | tuple) -> list[str]:
+    """A problem for each cancelled pair whose revert is not proven to be the
+    exact inverse of the commit it names (`_revert_merge_differs`, git's own
+    revert merge). A revert cancels its commit only once that proof passes; a
+    revert that fails it is refused, never counted as an ordinary change."""
+    problems = []
+    for revert, original in pairs:
+        why = _revert_merge_differs(repo_root, original.sha, revert.sha)
+        if why is not None:
+            problems.append(
+                f"{revert.sha[:12]} ({revert.header!r}) says it reverts {original.sha[:12]}, but it is not exactly "
+                f"its inverse ({why}), so it cancels nothing and the release cannot be sized. Write a partial "
+                "revert as an ordinary commit with its own type"
+            )
+    return problems
+
+
+def bumped(base: Semver, level: ReleaseLevel) -> Semver:
+    if level == ReleaseLevel.MAJOR:
+        return Semver(base.major + 1, 0, 0)
+    if level == ReleaseLevel.MINOR:
+        return Semver(base.major, base.minor + 1, 0)
+    if level == ReleaseLevel.PATCH:
+        return Semver(base.major, base.minor, base.patch + 1)
+    return base
+
+
+FIRST_RELEASE_VERSION = Semver(0, 1, 0)
+
+
+@dataclass(frozen=True)
+class Classification:
+    """What `classify_release` found.
+
+    `outcome` is `"first-release"` (no release tag yet; the version is the
+    fixed first one), `"none"` (net-zero: nothing to release) or `"release"`.
+    `expected` is the version a release made now must declare, None for
+    `"none"`. `problems` is non-empty when the state cannot be classified at
+    all (an unreadable baseline, or a net change no commit explains).
+    """
+
+    outcome: str
+    level: ReleaseLevel
+    baseline: BaselineOk | None
+    expected: Semver | None
+    content_head: str
+    commits: tuple[CommitInfo, ...]
+    survivors: tuple[CommitInfo, ...]
+    pairs: tuple[tuple[CommitInfo, CommitInfo], ...]
+    problems: tuple[str, ...]
+
+
+def content_head_of(repo_root: Path, head_ref: str, unit_rel: str) -> str:
+    """`head_ref`'s commit, or its parent when it is exactly the commit that
+    records the release itself (`prepare_commit_findings` is empty): the
+    commits the release is made of end before that commit. A commit that only
+    says `chore(release)` is not stripped."""
+    head = run_git(repo_root, "rev-parse", f"{head_ref}^{{commit}}")
+    subject = run_git(repo_root, "log", "-1", "--format=%s", head)
+    if RELEASE_COMMIT_RE.match(subject) and not prepare_commit_findings(repo_root, head, unit_rel):
+        parent = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{head}^"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if parent.returncode == 0:
+            return parent.stdout.strip()
+    return head
+
+
+# A checkout that holds main and every tag as the remote does (CI: a fresh
+# checkout with fetch-depth 0 and the tags fetched) sets this to 1, so its local
+# refs decide and origin is not asked. It holds only on GitHub's runners
+# (GITHUB_ACTIONS exactly `true`): anywhere else it is ignored, so a value left
+# in a shell cannot switch the remote comparison off.
+TAGS_COMPLETE_ENV = "PLUGIN_RELEASE_TAGS_COMPLETE"
+
+
+def tags_complete_shortcut() -> bool:
+    """Whether CI's shortcut applies: PLUGIN_RELEASE_TAGS_COMPLETE=1 on a GitHub
+    Actions runner, and nowhere else. The only place either variable is read:
+    every check that would trust the checkout's own tags asks this."""
+    return os.environ.get(TAGS_COMPLETE_ENV) == "1" and os.environ.get("GITHUB_ACTIONS") == "true"
+# The one version main may declare before any release tag exists: the first
+# release, merged and not yet tagged.
+FIRST_RELEASE_VERSION = Semver(0, 1, 0)
+_REMOTE_TIMEOUT_SECONDS = 60
+
+
+def remote_release_tags(repo_root: Path, plugin_name: str) -> tuple[list[str] | None, str | None]:
+    """`(names, None)`: the `<plugin_name>--vX.Y.Z` tags the `origin` remote
+    holds, by `git ls-remote --tags origin`; or `(None, why)` when there is no
+    origin or it cannot be asked. Never an empty list for a failure."""
+    url = subprocess.run(["git", "remote", "get-url", "origin"], cwd=repo_root, capture_output=True, text=True, check=False)
+    if url.returncode != 0:
+        return None, "this clone has no origin remote"
+    try:
+        listed = subprocess.run(
+            ["git", "ls-remote", "--tags", "origin", f"refs/tags/{plugin_name}--v*"],
+            cwd=repo_root, capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=_REMOTE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"origin did not answer within {_REMOTE_TIMEOUT_SECONDS} seconds"
+    if listed.returncode != 0:
+        return None, "origin could not be reached: " + (" ".join(listed.stderr.split()) or f"git ls-remote exited {listed.returncode}")
+    names = set()
+    for line in listed.stdout.splitlines():
+        ref = line.partition("\t")[2].removesuffix("^{}")
+        name = ref.removeprefix("refs/tags/")
+        if ref.startswith("refs/tags/") and name.startswith(f"{plugin_name}--v"):
+            try:
+                Semver.parse(name[len(plugin_name) + 3 :])
+            except ValueError:
+                continue
+            names.add(name)
+    return sorted(names), None
+
+
+def remote_state_problems(repo_root: Path) -> list[str]:
+    """Why this clone's `main` and release tags are not the remote's, or [].
+
+    Locally the classifier reads `main` and the tags as the remote holds them:
+    `refs/remotes/origin/main` must be the commit `git ls-remote origin
+    refs/heads/main` names, and the clone's release tags must be origin's, both
+    ways: every one origin holds, naming the same object, and none it lacks. A difference refuses with "fetch first"; an
+    origin that is missing or cannot be reached refuses too. CI's fresh checkout
+    (PLUGIN_RELEASE_TAGS_COMPLETE=1 on a GitHub Actions runner) is not asked."""
+    if tags_complete_shortcut():
+        return []
+    url = subprocess.run(["git", "remote", "get-url", "origin"], cwd=repo_root, capture_output=True, text=True, check=False)
+    if url.returncode != 0:
+        return ["this clone has no origin remote, so whether its main and release tags are the remote's cannot be known"]
+    try:
+        listed = subprocess.run(
+            ["git", "ls-remote", "origin", "refs/heads/main", "refs/tags/*--v*"],
+            cwd=repo_root, capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=_REMOTE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return [f"origin did not answer within {_REMOTE_TIMEOUT_SECONDS} seconds, so whether this clone's main and release tags are the remote's cannot be known"]
+    if listed.returncode != 0:
+        why = " ".join(listed.stderr.split()) or f"git ls-remote exited {listed.returncode}"
+        return [f"origin could not be reached ({why}), so whether this clone's main and release tags are the remote's cannot be known"]
+    remote_main: str | None = None
+    remote_tags: dict[str, str] = {}
+    for line in listed.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref == "refs/heads/main":
+            remote_main = sha
+        elif ref.startswith("refs/tags/") and not ref.endswith("^{}") and classify_release_tag(ref[len("refs/tags/"):]):
+            remote_tags[ref[len("refs/tags/"):]] = sha
+    problems = []
+    local_main = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"], cwd=repo_root, capture_output=True, text=True, check=False
+    ).stdout.strip() or None
+    if remote_main != local_main:
+        problems.append(
+            f"this clone's origin/main is {local_main[:12] if local_main else 'absent'}, while origin's main is "
+            f"{remote_main[:12] if remote_main else 'absent'}: fetch first (git fetch --tags origin)"
+        )
+    listed_local = subprocess.run(
+        ["git", "for-each-ref", "--format=%(objectname) %(refname:strip=2)", "refs/tags/"],
+        cwd=repo_root, capture_output=True, text=True, check=False,
+    )
+    if listed_local.returncode != 0:
+        raise GitError("the clone's tags cannot be listed: " + listed_local.stderr.strip())
+    local_tags = {
+        name: sha for sha, _, name in (line.partition(" ") for line in listed_local.stdout.splitlines())
+        if classify_release_tag(name)
+    }
+    for tag, sha in sorted(remote_tags.items()):
+        local = local_tags.get(tag)
+        if local != sha:
+            problems.append(
+                f"origin holds the release tag {tag}, which this clone "
+                + ("lacks" if not local else "holds on another object")
+                + ": fetch first (git fetch --tags origin)"
+            )
+    for tag in sorted(set(local_tags) - set(remote_tags)):
+        problems.append(
+            f"this clone holds the release tag {tag}, which origin does not: only the release workflow makes one, "
+            f"so delete the local tag (git tag -d {tag}) and fetch first (git fetch --tags origin)"
+        )
+    return problems
+
+
+def refuse_unless_remote_state(repo_root: Path, prefix: str) -> int | None:
+    """For a script's entry point: 1 after printing why, when the clone's main
+    and release tags are not the remote's (`remote_state_problems`); else None."""
+    problems = remote_state_problems(repo_root)
+    if not problems:
+        return None
+    print(f"{prefix}: REFUSED -- this clone does not hold main and the release tags as origin does:", file=sys.stderr)
+    for problem in problems:
+        print(f"  - {problem}", file=sys.stderr)
+    return 1
+
+
+def _untagged_main_problem(repo_root: Path, main_ref: str, main_version: Semver, plugin_name: object) -> str | None:
+    """Why no release may be sized when no release tag is found here while
+    main declares a version, or None in the one case that may: no release tag
+    exists on origin either and main declares 0.1.0, the first release merged
+    and not yet tagged (its correction pull request is sized as the first
+    release). A remote that cannot be asked is a refusal, never that case."""
+    if tags_complete_shortcut():
+        remote: list[str] = []
+    else:
+        if not isinstance(plugin_name, str) or not plugin_name:
+            return f"no release tag was found, while {main_ref} declares {main_version} but no plugin name, so origin cannot be asked for its tags"
+        remote, why = remote_release_tags(repo_root, plugin_name)
+        if remote is None:
+            return (
+                f"no release tag was found, while {main_ref} declares {main_version}, and origin cannot be asked "
+                f"which release tags it holds: {why}. A release cannot be sized without knowing; fix the remote "
+                "and run again."
+            )
+    if remote:
+        return (
+            f"no release tag was found, while {main_ref} declares {main_version} and origin holds {remote[-1]}: a "
+            "release made now would be sized as the first one, below or equal to what main already declares. "
+            "Fetch the tags (git fetch --tags) and run again."
+        )
+    if main_version == FIRST_RELEASE_VERSION:
+        return None
+    return (
+        f"no release tag exists, here or on origin, while {main_ref} declares {main_version}: only "
+        f"{FIRST_RELEASE_VERSION}, the first release before its tag is made, may stand without a tag. Tag the "
+        "release main declares first."
+    )
+
+
+def classify_release(
+    repo_root: Path,
+    unit_rel: str,
+    head_ref: str,
+    main_ref: str | None = None,
+    allow_rename: bool = False,
+) -> Classification:
+    """Classify the release `head_ref` would be. See the section comment
+    above for the three steps. With `main_ref` the examined commits are
+    `main_ref..<content head>`; without it, the commits since the newest
+    release tag (the whole history before the first one)."""
+    content_head = content_head_of(repo_root, head_ref, unit_rel)
+    baseline = resolve_baseline(repo_root, unit_rel, content_head, allow_rename=allow_rename, main_ref=main_ref)
+
+    def outcome(kind: str, **kwargs: object) -> Classification:
+        fields: dict = dict(
+            outcome=kind,
+            level=ReleaseLevel.NONE,
+            baseline=None,
+            expected=None,
+            content_head=content_head,
+            commits=(),
+            survivors=(),
+            pairs=(),
+            problems=(),
+        )
+        fields.update(kwargs)
+        return Classification(**fields)
+
+    if isinstance(baseline, BaselineError):
+        return outcome("release", problems=(baseline.message,))
+
+    # The version main declares is a floor whether or not a release tag is
+    # found: a clone without the tags (`git clone --no-tags`, a tag never
+    # fetched) must not size a release as the first one under a main that
+    # already declares a version.
+    if main_ref is not None:
+        main_manifest = read_json_at(repo_root, main_ref, f"{unit_rel}/{PLUGIN_MANIFEST_REL}")
+        declared = main_manifest.get("version") if isinstance(main_manifest, dict) else None
+        try:
+            main_version = Semver.parse(str(declared)) if declared is not None else None
+        except ValueError:
+            return outcome(
+                "release",
+                baseline=baseline if isinstance(baseline, BaselineOk) else None,
+                problems=(
+                    f"{main_ref} declares the version {declared!r}, which is not X.Y.Z, so it cannot serve as the "
+                    "floor a release must stay above; correct it first.",
+                ),
+            )
+        if main_version is not None and isinstance(baseline, BaselineNone):
+            plugin_name = main_manifest.get("name") if isinstance(main_manifest, dict) else None
+            problem = _untagged_main_problem(repo_root, main_ref, main_version, plugin_name)
+            if problem is not None:
+                return outcome("release", problems=(problem,))
+    if main_ref is not None and isinstance(baseline, BaselineOk):
+        if main_version is not None and main_version > baseline.version:
+            return outcome(
+                "release",
+                baseline=baseline,
+                problems=(
+                    f"{main_ref} declares {main_version}, which has no release tag (the newest is "
+                    f"{baseline.tag}); finish that release first. A release made now would be sized "
+                    "from the older tag and could declare a version below the one users install from main.",
+                ),
+            )
+
+    if main_ref is not None:
+        range_spec = f"{main_ref}..{content_head}"
+    elif isinstance(baseline, BaselineOk):
+        range_spec = f"{baseline.commit}..{content_head}"
+    else:
+        range_spec = content_head
+    commits = commits_in_range(repo_root, range_spec)
+    stale = stale_revert_problems(repo_root, commits)
+    if stale:
+        return outcome(
+            "first-release" if isinstance(baseline, BaselineNone) else "release",
+            baseline=baseline if isinstance(baseline, BaselineOk) else None,
+            commits=tuple(commits),
+            problems=tuple(stale),
+        )
+
+    if isinstance(baseline, BaselineNone):
+        survivors, pairs = surviving_surface_commits(repo_root, commits, unit_rel)
+        unproven = unproven_revert_problems(repo_root, pairs)
+        if unproven:
+            return outcome("first-release", commits=tuple(commits), pairs=tuple(pairs), problems=tuple(unproven))
+        return outcome(
+            "first-release",
+            expected=FIRST_RELEASE_VERSION,
+            commits=tuple(commits),
+            survivors=tuple(survivors),
+            pairs=tuple(pairs),
+        )
+
+    assert isinstance(baseline, BaselineOk)
+    if not surface_differs(repo_root, baseline.commit, content_head, unit_rel):
+        return outcome("none", baseline=baseline, commits=tuple(commits))
+
+    survivors, pairs = surviving_surface_commits(repo_root, commits, unit_rel)
+    unproven = unproven_revert_problems(repo_root, pairs)
+    if unproven:
+        return outcome("release", baseline=baseline, commits=tuple(commits), pairs=tuple(pairs), problems=tuple(unproven))
+    if not survivors:
+        return outcome(
+            "release",
+            baseline=baseline,
+            commits=tuple(commits),
+            pairs=tuple(pairs),
+            problems=(
+                f"the installed surface changed since {baseline.tag}, but no commit of "
+                f"{range_spec} that survives revert cancellation touches it. The change came "
+                "from outside the examined commits; finish whatever left it behind first.",
+            ),
+        )
+    level = required_level_for_range(survivors, baseline.version.major)
+    return outcome(
+        "release",
+        level=level,
+        baseline=baseline,
+        expected=bumped(baseline.version, level),
+        commits=tuple(commits),
+        survivors=tuple(survivors),
+        pairs=tuple(pairs),
+    )
+
+
+# ---------------------------------------------------------------------------
+# the form of a `revert:` commit
+# ---------------------------------------------------------------------------
+
+
+def _is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+
+
+def revert_form_findings(repo_root: Path, commit: CommitInfo) -> list[str]:
+    """Every way a `revert:` commit departs from the one revert form:
+
+    - its header is `revert: ` and the reverted commit's header exactly;
+    - its body says `This reverts commit <full hash>.`;
+    - that hash resolves to an ancestor whose header matches;
+    - no earlier revert of the same hash still stands;
+    - the revert is exactly the inverse of that commit's whole change;
+    - it carries no breaking marker.
+
+    Empty for a commit that is not a revert at all.
+    """
+    if commit.commit_type != "revert":
+        return []
+    label = f"{commit.sha[:12]} ({commit.header!r})"
+    if commit.is_marked_breaking:
+        return [f"{label}: a revert carries no breaking marker; removing released, supported "
+                "behaviour is an ordinary commit with the marker"]
+    target = reverted_hash(commit)
+    if target is None:
+        return [f"{label}: the body does not say 'This reverts commit <full hash>.' with the "
+                "full 40-character hash on a line of its own"]
+    probe = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{target}^{{commit}}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0 or probe.stdout.strip() != target:
+        return [f"{label}: {target} does not name a commit in this repository"]
+    if target == commit.sha or not _is_ancestor(repo_root, target, commit.sha):
+        return [f"{label}: {target} is not an ancestor of the revert"]
+
+    findings: list[str] = []
+    original_header = run_git(repo_root, "log", "-1", "--format=%s", target)
+    if commit.header != f"revert: {original_header}":
+        findings.append(
+            f"{label}: the header must be 'revert: ' followed by the reverted commit's header "
+            f"exactly ('revert: {original_header}')"
+        )
+
+    # Which earlier reverts of the same commit still stand: those that were not
+    # themselves cancelled, by the same pairing the classifier uses. A revert
+    # that was reverted, whose own revert was reverted again, stands once more.
+    between = commits_in_range(repo_root, f"{target}..{commit.sha}^")
+    cancelled = {c.sha for pair in cancellation_pairs(between) for c in pair}
+    standing = [
+        c for c in between if c.commit_type == "revert" and reverted_hash(c) == target and c.sha not in cancelled
+    ]
+    if standing:
+        findings.append(
+            f"{label}: {standing[0].sha[:12]} already reverts {target[:12]} and still stands; "
+            "revert that revert instead of repeating it"
+        )
+
+    # Exactness is decided by git's own revert merge alone: its tree, modes
+    # included, is compared with the revert's. A path the reverted commit
+    # changed that was renamed since is reverted at its new path, as `git
+    # revert` does it.
+    why = _revert_merge_differs(repo_root, target, commit.sha)
+    if why is not None:
+        findings.append(f"{label}: it is not exactly the inverse of {target[:12]}: {why}")
+    return findings
+
+
+# `git merge-tree --merge-base` exists from git 2.40.
+_MERGE_TREE_MIN_GIT = (2, 40)
+
+
+def _git_version(repo_root: Path) -> tuple[int, ...]:
+    match = re.match(r"git version (\d+)\.(\d+)", run_git(repo_root, "version"))
+    if match is None:
+        raise GitError("the git version cannot be read, so a revert cannot be proven exact")
+    return tuple(int(part) for part in match.groups())
+
+
+def _revert_merge_differs(repo_root: Path, target: str, revert_sha: str) -> str | None:
+    """None when the revert is exactly what `git revert` computes, else why not.
+
+    `git revert` is a three-way merge: the reverted commit is the base, the
+    revert's parent one side and the reverted commit's parent the other. That
+    merge, made by `git merge-tree --write-tree --merge-base=<target>
+    <revert^> <target^>`, must complete without a conflict and yield exactly the
+    revert's tree. The merge aligns lines by their position in the file, not by
+    nearby text, so a "revert" that undoes an identical block elsewhere gives a
+    different tree. A revert that needed a hand-resolved conflict cannot be
+    proven exact and is refused. A git too old for `--merge-base` is an error,
+    never a pass."""
+    version = _git_version(repo_root)
+    if version < _MERGE_TREE_MIN_GIT:
+        raise GitError(
+            f"git {'.'.join(map(str, version))} has no `merge-tree --merge-base`; git "
+            f"{'.'.join(map(str, _MERGE_TREE_MIN_GIT))} or later is needed to prove a revert exact"
+        )
+    parents = run_git(repo_root, "rev-list", "--parents", "-n", "1", target).split()[1:]
+    if len(parents) > 1:
+        return "it reverts a merge commit, whose inverse depends on the parent chosen"
+    # The reverted commit's parent, or the empty tree for a root commit.
+    other_side = parents[0] if parents else run_git(repo_root, "hash-object", "-t", "tree", "/dev/null")
+    merged = subprocess.run(
+        ["git", "merge-tree", "--write-tree", "--no-messages", f"--merge-base={target}", f"{revert_sha}^", other_side],
+        cwd=repo_root, capture_output=True, text=True, check=False,
+    )
+    if merged.returncode == 1:
+        return "git's revert merge stops on a conflict, so a hand-resolved revert cannot be proven exact; write it as an ordinary commit"
+    if merged.returncode != 0:
+        raise GitError(merged.stderr.strip() or f"git merge-tree exited {merged.returncode}")
+    tree = merged.stdout.split("\n", 1)[0].strip()
+    expected = run_git(repo_root, "rev-parse", f"{revert_sha}^{{tree}}")
+    if tree != expected:
+        return "git's revert merge, with the reverted commit as its base, does not give the revert's tree"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# the unit's CHANGELOG: its sections, and the notes a release writes
+# ---------------------------------------------------------------------------
+
+_CHANGELOG_SECTION_RE = re.compile(r"^## \[([^\]]+)\]", re.MULTILINE)
+CHANGELOG_PREAMBLE = (
+    "# Changelog\n\n"
+    "All notable changes to this bundle are documented here.\n"
+    "Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).\n\n"
+)
+
+
+def split_changelog(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """`(preamble, [(version heading, section text), ...])`, topmost first.
+    A section runs from its `## [version]` line up to the next one, and the
+    sections joined after the preamble give the text back exactly."""
+    matches = list(_CHANGELOG_SECTION_RE.finditer(text))
+    if not matches:
+        return text, []
+    sections = []
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        sections.append((match.group(1), text[match.start() : end]))
+    return text[: matches[0].start()], sections
+
+
+def _description(header: str) -> str:
+    _, _, rest = header.partition(": ")
+    rest = rest.strip() or header
+    return rest[0].upper() + rest[1:]
+
+
+def release_notes_section(version: str, survivors: list[CommitInfo]) -> str:
+    """The CHANGELOG section for `version`, written from the commits that
+    survive revert cancellation and touch the installed surface: one line per
+    commit, grouped Breaking changes, Added (`feat`), Fixed (`fix`) and
+    Changed (everything else). A cancelled pair is not in `survivors`, so it
+    is not in the notes."""
+    groups: dict[str, list[str]] = {"Breaking changes": [], "Added": [], "Fixed": [], "Changed": []}
+    for commit in survivors:
+        if commit.is_marked_breaking:
+            group = "Breaking changes"
+        elif commit.commit_type == "feat":
+            group = "Added"
+        elif commit.commit_type == "fix":
+            group = "Fixed"
+        else:
+            group = "Changed"
+        groups[group].append(f"- {_description(commit.header)}")
+    out = [f"## [{version}]\n"]
+    for group, lines in groups.items():
+        if lines:
+            out.append(f"\n### {group}\n\n" + "\n".join(lines) + "\n")
+    return "".join(out) + "\n"
+
+
+def with_release_section(changelog: str | None, version: str, section: str) -> str:
+    """`changelog` with the section for `version` topmost, and every byte
+    outside that section as it was.
+
+    A section is its heading line through the blank line that separates it
+    from the next heading (the last one in a file ends wherever the file
+    does). A section that already carries `version`, written by hand on the
+    staging branch, is kept word for word and moved to the top if it is not
+    there; `section` (the generated notes) is used only when there is none. To
+    regenerate the notes, the section is deleted first. A changelog whose
+    topmost section already is the one for `version` comes back unchanged.
+
+    The one separator this adds is a single `\n` when the section to place
+    does not already end in a blank line and something follows it, so the
+    next heading starts after one blank line. Nothing else is stripped,
+    trimmed or normalised: not the preamble, not any earlier section.
+    """
+    if changelog is None:
+        return CHANGELOG_PREAMBLE + section
+    matches = list(_CHANGELOG_SECTION_RE.finditer(changelog))
+    if not matches:
+        gap = "" if changelog.endswith("\n\n") else ("\n" if changelog.endswith("\n") else "\n\n")
+        return changelog + gap + section
+    spans = [
+        (m.group(1), m.start(), matches[i + 1].start() if i + 1 < len(matches) else len(changelog))
+        for i, m in enumerate(matches)
+    ]
+    if spans[0][0] == version:
+        return changelog
+    existing = next((span for span in spans if span[0] == version), None)
+    if existing is not None:
+        chosen = changelog[existing[1] : existing[2]]
+        rest = changelog[: existing[1]] + changelog[existing[2] :]
+    else:
+        chosen, rest = section, changelog
+    if not chosen.endswith("\n\n"):
+        chosen += "\n" if chosen.endswith("\n") else "\n\n"
+    first = matches[0].start()
+    return rest[:first] + chosen + rest[first:]
+
+
+_ONE_BLANK_BEFORE_RE = re.compile(r"[^\r\n](\r?\n)\r?\n\Z")
+
+
+def _one_blank_line_before(text_before: str) -> bool:
+    """The text before a heading ends with a non-empty line and then exactly one
+    blank line (either line ending); a heading at the very start of a file is
+    fine."""
+    return text_before == "" or _ONE_BLANK_BEFORE_RE.search(text_before) is not None
+
+
+def changelog_structure_findings(before: str | None, after: str, version: str, strict_junctions: bool = True) -> list[str]:
+    """Re-parse `after` and require its sections to be `version` and then every
+    section `before` had, in order, each heading found at the start of a line.
+    A heading that was run on to the line above (no newline, no blank line) is
+    not found, so the section it names has disappeared, and that is a finding.
+    The two headings next to the one section this adds are each preceded by
+    exactly one blank line."""
+    found = [(m.group(1), m.start()) for m in _CHANGELOG_SECTION_RE.finditer(after)]
+    old = [m.group(1) for m in _CHANGELOG_SECTION_RE.finditer(before)] if before else []
+    want = [version] + [heading for heading in old if heading != version]
+    findings: list[str] = []
+    if [heading for heading, _ in found] != want:
+        findings.append(
+            f"the CHANGELOG's sections are {[h for h, _ in found]} where {want} are required: every earlier "
+            "section must still be found, in order, with its heading at the start of a line, and the release's once"
+        )
+        return findings
+    if strict_junctions:
+        for index in (0, 1):
+            if index < len(found) and not _one_blank_line_before(after[: found[index][1]]):
+                findings.append(
+                    f"the heading [{found[index][0]}] is not preceded by exactly one blank line"
+                )
+    return findings
+
+
+def changelog_findings(main_text: str, head_text: str, declared: str) -> list[str]:
+    """What the release check holds a CHANGELOG to once `main` has one: the
+    text above its sections is main's, byte for byte; the sections below the
+    new one are main's, byte for byte; and what stands between is exactly one
+    section, the topmost, for `declared`. Nothing is stripped or normalised
+    before the comparison."""
+    first = _CHANGELOG_SECTION_RE.search(main_text)
+    split = first.start() if first else len(main_text)
+    above, below = main_text[:split], main_text[split:]
+    if not head_text.startswith(above):
+        return ["the CHANGELOG's text above its sections changed"]
+    if len(head_text) < len(above) + len(below) or not head_text.endswith(below):
+        return ["the CHANGELOG's earlier sections are not unchanged, byte for byte"]
+    top = head_text[len(above) : len(head_text) - len(below)]
+    headings = [m.group(1) for m in _CHANGELOG_SECTION_RE.finditer(top)]
+    if headings != [declared] or not top.startswith(f"## [{declared}]"):
+        return [
+            f"the new topmost CHANGELOG section must be the single section [{declared}]; "
+            f"what was added is {headings or 'no section'}"
+        ]
+    return changelog_structure_findings(main_text, head_text, declared)
 
 
 # ---------------------------------------------------------------------------
@@ -1541,9 +2656,12 @@ def parse_manifest_shape(
     of this shape itself -- by then it is already known.
     """
     where = f"{unit_rel}/{MCP_MANIFEST_REL}"
-    raw = read_bytes_at(repo_root, ref, f"{unit_rel}/{MCP_MANIFEST_REL}")
+    try:
+        raw = read_bytes_at(repo_root, ref, f"{unit_rel}/{MCP_MANIFEST_REL}")
+    except GitError as exc:
+        return None, [f"{where} at {ref}: the file cannot be read ({one_line(exc)})."]
     if raw is None:
-        return None, [f"{where} at {ref}: the file is absent or unreadable at this ref."]
+        return None, [f"{where} at {ref}: the file is absent at this ref."]
 
     try:
         root = strict_json_decode(raw)
@@ -1635,17 +2753,29 @@ def mcp_dependency_shape_findings(
         return findings
 
     candidates: list[tuple[str, str]] = []
+    misplaced: list[str] = []
     for server in manifest.servers:
-        for arg in server.args:
+        for position, arg in enumerate(server.args):
             match = _DEPENDENCY_ARG_PATTERN.match(arg)
             if match is not None and match.group(1) == package:
                 candidates.append((server.key, match.group(2)))
-
+                # The specifier is the value of `--from`, at its fixed position. Read
+                # anywhere in the array, a swap of the specifier and the executable
+                # would leave every range check green over a different command.
+                if position == 0 or server.args[position - 1] != "--from":
+                    misplaced.append(f"mcpServers.{server.key}.args[{position}]")
     if len(candidates) != 1:
         findings.append(
             f"{where} at {ref}: the bundle declares {package}'s dependency specifier "
             f"{len(candidates)} time(s) across mcpServers ({candidates!r}); exactly one is "
             "required bundle-wide."
+        )
+        return findings
+
+    if misplaced:
+        findings.append(
+            f"{where} at {ref}: the {package} dependency specifier must be the value that follows "
+            f"`--from`; it sits elsewhere at {', '.join(misplaced)}."
         )
         return findings
 
@@ -1661,53 +2791,30 @@ def mcp_dependency_shape_findings(
 
 
 # ---------------------------------------------------------------------------
-# release-tag classification -- the ONE classifier `.githooks/pre-push` and
-# `scripts/audit_release_tag.py` both use, so a tag's shape can never mean
-# something different on one surface than on the other.
-#
-# Before this was shared, the hook classified a candidate release tag with
-# its OWN shell glob (`*--v[0-9]*.[0-9]*.[0-9]*` / `*/v[0-9]*.[0-9]*.[0-9]*`)
-# while the audit used this module's anchored regex. A shell glob's
-# `[0-9]*` only anchors the FIRST character as a digit -- the `*` after it
-# matches any character at all, digits included -- so an entirely unrelated
-# tag like `notes--v1x.2y.3z` matched the hook's glob (and was refused as an
-# unresolvable release) even though this regex correctly treats it as not
-# release-shaped at all, exactly as the audit already did. Both surfaces now
-# call `classify_release_tag` -- the hook via a small Python helper (see
-# `.githooks/pre-push`'s own `classify_tag_shape`), not a second shell
-# pattern -- so they cannot independently drift about what counts as a
-# release-shaped tag again.
+# release-tag classification -- the ONE definition of what a release tag looks
+# like, used by `.githooks/pre-push` and `scripts/audit_release_tag.py`, so a
+# tag's shape can never mean something different on one surface than on the
+# other. A shell glob's `[0-9]*` only anchors the FIRST character as a digit,
+# so the hook asks this anchored regex through a small Python helper instead
+# of carrying a second, looser pattern of its own.
 # ---------------------------------------------------------------------------
 
-_NAME_SHAPED_TAG_RE = re.compile(r"^(?P<name>.+)--v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)$")
-_PATH_SHAPED_TAG_RE = re.compile(r"^(?P<unit>.+)/v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)$")
+_RELEASE_TAG_RE = re.compile(r"^(?P<name>.+)--v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)$")
 
 
 @dataclass(frozen=True)
-class NameShapedTag:
+class ReleaseTag:
     name: str
     version_text: str
 
 
-@dataclass(frozen=True)
-class PathShapedTag:
-    unit_rel: str
-    version_text: str
-
-
-def classify_release_tag(tag_name: str) -> "NameShapedTag | PathShapedTag | None":
-    """This repository's two release-tag shapes, matched strictly against a
-    literal `X.Y.Z` version -- not merely a substring containing `--v` or
-    `/v` somewhere, and not a shell glob's looser character class. `None`
-    for anything else: an ordinary, non-release tag is not release-shaped at
-    all, a genuine no-op for both callers, not a failure to resolve one.
-    """
-    match = _NAME_SHAPED_TAG_RE.match(tag_name)
+def classify_release_tag(tag_name: str) -> ReleaseTag | None:
+    """The one release-tag shape, `<name>--vX.Y.Z`, matched strictly against
+    a literal `X.Y.Z` version. `None` for anything else: an ordinary tag is
+    not release-shaped at all."""
+    match = _RELEASE_TAG_RE.match(tag_name)
     if match:
-        return NameShapedTag(name=match.group("name"), version_text=match.group("version"))
-    match = _PATH_SHAPED_TAG_RE.match(tag_name)
-    if match:
-        return PathShapedTag(unit_rel=match.group("unit"), version_text=match.group("version"))
+        return ReleaseTag(name=match.group("name"), version_text=match.group("version"))
     return None
 
 

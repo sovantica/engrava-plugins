@@ -11,10 +11,8 @@
 // commitlint.yml asks commitlint for its effective rule and fails the job unless
 // it admits exactly the two tiers of commit-scopes.json.
 //
-// Note that `ignores` below skips whole messages before any rule runs: any
-// message beginning with merge or revert plus whitespace or a colon. That is
-// a message-shape exemption -- merge and revert commits are not Conventional
-// Commits -- not an author exemption, and it is the only predicate here.
+// `ignores` below is empty: no message is skipped before the rules run, so a
+// subject that says Merge or Revert is held to the Conventional Commit grammar.
 //
 // There used to be a second predicate matching dependabot's sign-off line
 // anywhere in the message, to route around `body-max-line-length` (dependabot
@@ -88,12 +86,15 @@ module.exports = {
   // predicate below is the only thing that decides an exemption.
   defaultIgnores: false,
 
-  ignores: [
-    // Merge and revert commits are not Conventional Commits. This skips any
-    // message that *starts* with either word, in any capitalisation. A message
-    // that mentions either word later is linted normally.
-    (message) => /^(merge|revert)[\s:]/i.test(message),
-  ],
+  // Nothing is skipped. A merge subject is not a Conventional Commit either, so
+  // `Merge ...` fails the grammar like any other free-form subject, and a
+  // one-parent commit that merely says "Merge" cannot slip through unlinted. A
+  // revert is not skipped: git's own subject (`Revert "..."`) fails the grammar,
+  // so every revert is written in the one form the release tooling reads,
+  // `revert: <the reverted header>` with `This reverts commit <full hash>.` in
+  // the body, and is linted as the Conventional Commit it is. The commit-msg hook
+  // still skips a TRUE merge commit (git writes its message), by MERGE_HEAD.
+  ignores: [],
 
   plugins: [
     {

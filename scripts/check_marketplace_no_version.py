@@ -32,7 +32,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from plugin_release_lib import JsonReadError, strict_json_decode
+from plugin_release_lib import JsonReadError, exit_on_git_error, strict_json_decode
 
 DEFAULT_MANIFEST = Path(".claude-plugin/marketplace.json")
 
@@ -100,4 +100,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(exit_on_git_error(main, sys.argv))

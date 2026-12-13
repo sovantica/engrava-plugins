@@ -12,7 +12,7 @@ Assume every commit message, PR title, PR body, branch name, code comment, and d
 | License | MIT |
 | Primary language | JSON + Markdown |
 | Default branch for PRs | `main` |
-| Release flow | GitHub Flow / single trunk (`main` only; no release automation) |
+| Release flow | Release pull requests from `release/engrava-vX.Y.Z` into `main`; the release workflow tags `engrava--vX.Y.Z` |
 | Contribution model | issues + PRs on GitHub |
 
 ## Repository-specific rules
@@ -40,7 +40,7 @@ Breaking changes: add `!` after type/scope AND a `BREAKING CHANGE:` footer.
 
 **Keep messages terse.** The header carries the change; add at most one short line of context. Do not itemize every file or sub-change — the diff is already in git, and detail belongs in the linked issue/PR. **For fixes especially:** a header like `fix: bugfixes` or `fix(<scope>): assorted fixes` is preferred over a list of every bug addressed. Don't write a development diary.
 
-**Branch + commit hygiene.** Use the public release tag (`vX.Y.Z`) and this repo's GitHub issue/PR numbers (`#N`) as your only durable identifiers. Locally-documented ADRs (`docs/adr/ADR-NNN-*.md`) may be referenced once the corresponding file exists in this repo. Generic feature descriptions and Conventional Commit headers are always welcome.
+**Branch + commit hygiene.** Use the public release tag (`engrava--vX.Y.Z`) and this repo's GitHub issue/PR numbers (`#N`) as your only durable identifiers. Locally-documented ADRs (`docs/adr/ADR-NNN-*.md`) may be referenced once the corresponding file exists in this repo. Generic feature descriptions and Conventional Commit headers are always welcome.
 
 **Before committing**, ask: could this commit message, branch name, or referenced symbol reveal information about a workflow that should stay private? If unsure, ask a maintainer. When in doubt, default to omitting the reference.
 
@@ -51,7 +51,7 @@ A commit-message hook (installed locally) provides a quick feedback loop for thi
 A changelog entry is a one-line note to a user about what changed for them. It is not a development diary.
 
 - **One line per entry.** Imperative mood, the user-facing effect, no trailing prose. `Load sqlite-vec on the connection's worker thread so configuration no longer crashes.` — not a paragraph explaining the threading model.
-- **The CHANGELOG is hand-maintained when present.** This repo does not publish package releases from branch automation.
+- **The bundle CHANGELOG is written by `make release-prepare`.** A section written by hand for the version is kept word for word; otherwise the notes are generated from the commits.
 - **Write for the reader, not the author.** State what changed and why it matters to someone using the project — omit the investigation story, the internal reasoning, and any build/CI/benchmark mechanics that are not user-visible.
 - **No internal metrics or thresholds.** Never quote internal gate floors, coverage numbers, benchmark scores, or private tooling names in a public CHANGELOG. Generic "added a pre-release quality gate" is enough.
 - **`Keep a Changelog` grouping is fine** (Added / Fixed / Changed / Deprecated / Removed / Security), but each bullet stays to a single line.
@@ -61,17 +61,20 @@ If you find yourself writing a second sentence to justify the first, the detail 
 
 ## Branching
 
-This repo follows a single-trunk GitHub Flow: `main` is the only permanent branch.
+`main` is the only permanent branch and the default branch. Users install from it, so it takes only two kinds of pull request. See `CONTRIBUTING.md` ("Branches and pull requests", "Releases") for the detail.
 
 | Branch | Role |
 |---|---|
-| `main` | Stable default branch. All changes land through PRs with green CI. |
-| `<type>/<kebab-description>` | Short-lived feature, fix, chore, docs, and maintenance branches. |
-| `feature/<epic>` or `release/v<X.Y.Z>` | Optional temporary staging branches for larger multi-PR work. They are not permanent and do not trigger release automation. |
+| `main` | Permanent default branch, and what users install. |
+| `release/engrava-vX.Y.Z` | Temporary staging branch named for the version it releases. A maintainer opens the release pull request from it. |
+| `<type>/<kebab-description>` | Short-lived work branch. Its pull request is accepted only when it is a no-release change. |
 
-Open PRs from short-lived branches targeting `main`. Branch names should describe the change in plain English (`feature/priority-signal-hybrid-search`, `fix/empty-count-on-mindql`, `docs/quickstart-update`).
+- A change to what users install (anything under `plugins/engrava/`, or the marketplace manifest) is released, not merged on its own: a maintainer takes it into the next release, and its commits are kept as one squash commit with the author's message.
+- A no-release pull request has only commits of the types `ci`, `docs`, `chore`, `test`, `build`, `refactor` or `style`, leaves what users install unchanged, and comes from a branch of this repository.
+- The release workflow on `main` creates the release tag `engrava--vX.Y.Z` and the GitHub Release. Never create or push a release tag by hand.
+- Squash merges only. There is no permanent `dev` branch.
 
-There is no permanent `dev` branch, no release-trigger branch, and no semantic-release flow.
+Branch names should describe the change in plain English (`feature/priority-signal-hybrid-search`, `fix/empty-count-on-mindql`, `docs/quickstart-update`).
 
 ## Contributions
 
@@ -79,7 +82,7 @@ External contributions are welcome. Please:
 
 1. Read `CONTRIBUTING.md` for the contribution flow.
 2. Open an issue first if the change is non-trivial — it's faster than rework after a PR.
-3. Branch from `main`, follow Conventional Commits, run the local quality gate before pushing.
-4. Open a PR targeting `main`. CI must be green before review.
+3. Branch from `main`, follow Conventional Commits, run `make check` before pushing.
+4. Open a PR targeting `main`. A change to what users install is taken into a release by a maintainer; CI must be green before review.
 
 Code review uses GitHub PR comments. Discussions for design questions live in GitHub Discussions if enabled.
