@@ -9,6 +9,16 @@ memory database for AI agents, into the agent hosts people already run.
 > `engrava--vX.Y.Z` with a GitHub Release, and `main` always holds the latest
 > release.
 
+## Install
+
+You need Claude Code 2.1.275 or later. In Claude Code, add the marketplace and
+install the plugin:
+
+```
+/plugin marketplace add sovantica/engrava-plugins
+/plugin install engrava@sovantica
+```
+
 ## What belongs here, and what does not
 
 `engrava-integrations` owns the framework-interface seam — library adapters

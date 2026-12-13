@@ -11,6 +11,16 @@ The server is launched with [`uv`](https://docs.astral.sh/uv/)'s `uvx`, so
 
 This plugin needs Claude Code 2.1.275 or later.
 
+## Install
+
+You need Claude Code 2.1.275 or later. In Claude Code, add the marketplace and
+install the plugin:
+
+```
+/plugin marketplace add sovantica/engrava-plugins
+/plugin install engrava@sovantica
+```
+
 ## Before your first session
 
 The first time Claude Code starts the server, `uvx` downloads it, a few tens of
@@ -344,7 +354,7 @@ either way.
 
 ## Supported platforms
 
-This bundle resolves `${HOME}`, which every POSIX system (Linux, macOS) sets.
+This bundle is tested on Linux. It resolves `${HOME}`, which POSIX systems set, so macOS is expected to work the same way, but it has not been tested there.
 On a host that does not set `${HOME}`, the server fails to start with a clear
 error rather than silently opening a store somewhere unexpected. That loud
 failure is the intended behavior, not a bug to work around.
