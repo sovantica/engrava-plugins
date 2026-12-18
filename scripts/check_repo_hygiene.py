@@ -45,7 +45,7 @@ README = Path("README.md")
 
 # SHA-256 of the normalised paragraph. It is a tripwire against drift, not an
 # authority: see the module docstring.
-CANONICAL_DIGEST = "7e635640c25f1ed49f42716d027365550180e8c5fd5ad421aa8f8008f3eaaa25"
+CANONICAL_DIGEST = "322dc79b030c3e5e9f85810d30c660a499df52b235f6cb5f74060a2eb87b77c3"
 
 
 def repo_root() -> Path:

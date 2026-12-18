@@ -21,10 +21,10 @@ install the plugin:
 
 ## What belongs here, and what does not
 
-`engrava-integrations` owns the framework-interface seam — library adapters
+`engrava-integrations` owns the framework-interface seam: library adapters
 implementing a framework's own memory interface (LangGraph `BaseStore`, Google
 ADK `BaseMemoryService`, OpenAI Agents SDK `Session`, CrewAI, LlamaIndex).
-`engrava-plugins` owns the harness seam — installable bundles for agent hosts.
+`engrava-plugins` owns the harness seam: installable bundles for agent hosts.
 `engrava-mcp` owns the tool seam.
 
 That split is the point of three repositories rather than one, so it is checked

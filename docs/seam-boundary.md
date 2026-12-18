@@ -13,5 +13,5 @@ deliberate change to the pinned digest as well -- which is what makes it a bound
 agreed between three repositories rather than a sentence any one of them can edit.
 
 <!-- canonical:start -->
-`engrava-integrations` owns the framework-interface seam — library adapters implementing a framework's own memory interface (LangGraph `BaseStore`, Google ADK `BaseMemoryService`, OpenAI Agents SDK `Session`, CrewAI, LlamaIndex). `engrava-plugins` owns the harness seam — installable bundles for agent hosts. `engrava-mcp` owns the tool seam.
+`engrava-integrations` owns the framework-interface seam: library adapters implementing a framework's own memory interface (LangGraph `BaseStore`, Google ADK `BaseMemoryService`, OpenAI Agents SDK `Session`, CrewAI, LlamaIndex). `engrava-plugins` owns the harness seam: installable bundles for agent hosts. `engrava-mcp` owns the tool seam.
 <!-- canonical:end -->
