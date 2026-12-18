@@ -1,7 +1,9 @@
 # engrava-plugins
 
 Installable bundles that wire [Engrava](https://github.com/sovantica/engrava), a
-memory database for AI agents, into the agent hosts people already run.
+memory database for AI agents, into the agent hosts people already run. The
+first bundle gives Claude Code a memory that carries over between sessions,
+kept in one file you own.
 
 > **Status: the first bundle exists.** The Engrava bundle for Claude Code lives
 > in [`plugins/engrava/`](plugins/engrava/). Read its README there for what it

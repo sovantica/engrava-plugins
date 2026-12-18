@@ -4,6 +4,16 @@ Persistent, searchable memory for your AI agent, backed by
 [Engrava](https://github.com/sovantica/engrava), a memory database for AI
 agents.
 
+## What it does
+
+The bundle adds the engrava memory server and a memory skill to Claude Code. The
+skill tells Claude to save decisions, stated preferences, facts about you or
+your project, and corrections as they come up, without asking each time, and to
+search memory before it assumes it does not know something. Everything goes
+into one file on your machine (see
+[Where your memory lives](#where-your-memory-lives)). To stop it, uninstall or
+disable the plugin; the file stays until you delete it.
+
 ## Requirements
 
 The server is launched with [`uv`](https://docs.astral.sh/uv/)'s `uvx`, so
@@ -23,11 +33,10 @@ install the plugin:
 
 ## Before your first session
 
-The first time Claude Code starts the server, `uvx` downloads it, a few tens of
-megabytes. On a slow link that can take longer than Claude Code waits for an MCP
-server to start, and the session then shows the engrava server as not
-connected. So fetch it once, after you install the plugin and before you open a
-session:
+The first time Claude Code starts the server, `uvx` downloads it. On a slow
+link that can take longer than Claude Code waits for an MCP server to start,
+and the session then shows the engrava server as not connected. So fetch it
+once, after you install the plugin and before you open a session:
 
 ```
 uvx --from "engrava-mcp>=0.8,<0.9" engrava-mcp --version
@@ -87,8 +96,9 @@ this store.
 Out of the box, search is **lexical full-text search**, not semantic
 (meaning-based) search. This bundle ships with no embedding model
 configured, so vector search is inert. The knowledge graph is unaffected, and
-structured `FIND` queries still work. That is the only MindQL command this
-server exposes, so treat "query support" as `FIND` and nothing else.
+structured `FIND` queries still work. That is the only MindQL (Engrava's query
+language) command this server exposes, so treat "query support" as `FIND` and
+nothing else.
 
 **Semantic search is off, and turning it on later is a migration, not a
 configuration flag.** Everything you store while it is off carries no
@@ -154,9 +164,9 @@ whichever machine is actually running Ollama; it does not have to be this
 one, and the example `base_url` below is only the default for a local
 install; point it at your server's real address if Ollama runs elsewhere).
 If you have not done that, the failure does not show up when you configure
-it. It shows up later, at the moment something tries to embed, which is a
-worse failure shape than finding out immediately. It also needs one extra pulled
-into the CLI's environment, the same way the OpenAI path below does:
+it. It shows up later, at the moment something tries to embed, which is
+worse than finding out right away. It also needs one extra pulled into the
+CLI's environment, the same way the OpenAI path below does:
 `engrava[embeddings-ollama]` rather than bare `engrava`: without it the CLI
 fails with `ImportError: httpx is required for OllamaProvider`.
 
@@ -250,8 +260,8 @@ That restores into the same file it just snapshotted, which needs no
 `--clear` on a target with no existing embeddings. A restore writes every
 thought, edge and action back with a higher revision than it had and raises the
 database's restore epoch by one; the snapshot records the epoch it was taken at.
-If you have enabled the
-audit journal yourself (only through your own exported `ENGRAVA_MCP_CONFIG`;
+If you have enabled the journal
+yourself (only through your own exported `ENGRAVA_MCP_CONFIG`;
 the default route never does), this self-restore can instead refuse on a
 collision; add `--orphan-journal-entries` only if you accept that the
 journal can then describe replaced data while verification still reports it
@@ -335,7 +345,7 @@ your old snapshot. Instead, take a **new** snapshot right now, one that
 includes everything you have written since, embedded or not, and restore
 with `--clear --re-embed` from *that* one. Your thoughts, edges and actions
 are preserved this way; if you journal, `--clear` still empties it, and a
-snapshot never contains journal entries, so that audit history is lost
+snapshot never contains journal entries, so that journal history is lost
 either way.
 
 ### What you lose by skipping a step
