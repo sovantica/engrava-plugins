@@ -30,6 +30,11 @@ correction so it is unmistakable on its own ("X is not Y, as previously recorded
 X is Z"), and when a search returns two memories that disagree, say so and
 reconcile them rather than taking the first one.
 
+This holds even when the user asks you to change, edit or update a memory. They
+are asking for the right fact to be remembered, not for an old record to be
+rewritten: store a new memory that says what it replaces, and leave the old one
+alone. Do not call `update_thought` or `delete_thought` for it.
+
 **Leave deduplication off.** `store_thought` accepts a deduplication option and
 it is off by default; a plain add is the normal path. With the option on, storing
 the same content again in the same scope returns the memory you already have

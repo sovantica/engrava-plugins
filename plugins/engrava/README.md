@@ -8,11 +8,27 @@ agents.
 
 The bundle adds the engrava memory server and a memory skill to Claude Code. The
 skill tells Claude to save decisions, stated preferences, facts about you or
-your project, and corrections as they come up, without asking each time, and to
-search memory before it assumes it does not know something. Everything goes
-into one file on your machine (see
+your project, and corrections to engrava as they come up, without asking each
+time, and to search it before it assumes it does not know something. Everything
+it stores goes into one file on your machine (see
 [Where your memory lives](#where-your-memory-lives)). To stop it, uninstall or
 disable the plugin; the file stays until you delete it.
+
+### Turn off Claude Code's own auto memory
+
+Claude Code has a built-in auto memory that is on by default. It writes notes to
+files under `~/.claude/projects/<project>/memory/`. When both are on, Claude may
+save to those files instead of engrava, and then nothing reaches engrava. Turn
+the built-in one off for the project where you use this bundle, in any one of
+these ways:
+
+- open `/memory` in a session and use the auto memory toggle, which saves
+  `autoMemoryEnabled` to `~/.claude/settings.json`;
+- put `{ "autoMemoryEnabled": false }` in the project's `.claude/settings.json`;
+- start Claude Code with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the environment.
+
+To check that engrava is in use, ask Claude to remember something and look for a
+`store_thought` call in the tool output.
 
 ## Requirements
 
