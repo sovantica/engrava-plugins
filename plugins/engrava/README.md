@@ -9,23 +9,28 @@ agents.
 The bundle adds the engrava memory server and a memory skill to Claude Code. The
 skill tells Claude to save decisions, stated preferences, facts about you or
 your project, and corrections to engrava as they come up, without asking each
-time, and to search it before it assumes it does not know something. Everything
-it stores goes into one file on your machine (see
+time, and to search it before it assumes it does not know something. It also
+tells Claude to leave out passwords, keys and other secrets. Everything it
+stores goes into one SQLite database on your machine (see
 [Where your memory lives](#where-your-memory-lives)). To stop it, uninstall or
-disable the plugin; the file stays until you delete it.
+disable the plugin; the database stays until you delete it.
 
 ### Turn off Claude Code's own auto memory
 
 Claude Code has a built-in auto memory that is on by default. It writes notes to
-files under `~/.claude/projects/<project>/memory/`. When both are on, Claude may
-save to those files instead of engrava, and then nothing reaches engrava. Turn
-the built-in one off for the project where you use this bundle, in any one of
+files under `~/.claude/projects/<project>/memory/`, separately for each project,
+while engrava by default keeps one memory for all your projects on this machine.
+When both are on, Claude may save to those files instead of engrava, or to both.
+From version 0.8.2 on, the `engrava-mcp` server asks Claude to prefer engrava,
+but that is a request, not a block. So turn the built-in one off, in any one of
 these ways:
 
-- open `/memory` in a session and use the auto memory toggle, which saves
-  `autoMemoryEnabled` to `~/.claude/settings.json`;
-- put `{ "autoMemoryEnabled": false }` in the project's `.claude/settings.json`;
-- start Claude Code with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the environment.
+- for all your projects: open `/memory` in a session and use the auto memory
+  toggle, which saves `autoMemoryEnabled` to `~/.claude/settings.json`;
+- for one project: put `{ "autoMemoryEnabled": false }` in the project's
+  `.claude/settings.json`;
+- for the sessions you start that way: start Claude Code with
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the environment.
 
 To check that engrava is in use, ask Claude to remember something and look for a
 `store_thought` call in the tool output.
@@ -47,6 +52,10 @@ install the plugin:
 /plugin install engrava@sovantica
 ```
 
+Then
+[turn off Claude Code's own auto memory](#turn-off-claude-codes-own-auto-memory),
+otherwise Claude may not save to engrava.
+
 ## Before your first session
 
 The first time Claude Code starts the server, `uvx` downloads it. On a slow
@@ -64,9 +73,13 @@ finish and start a new session. Claude Code may wait a while before it tries a
 server that failed to start again, so if the new session still shows it as not
 connected, start another later.
 
+If engrava does not seem to be used, open `/mcp` and look whether the server is
+connected. Claude Code may give no other sign when the server could not start,
+for example because `uv` is not installed.
+
 ## Where your memory lives
 
-Memory is stored in a single SQLite file at:
+Memory is stored in a SQLite database at:
 
 ```
 ${HOME}/.engrava-memory.db
@@ -86,11 +99,35 @@ then delete that file and any `-wal` or `-shm` sibling files sitting next to it
 database out from under a running server can leave uncheckpointed writes in the
 `-wal` file and give sessions that are still open an inconsistent view.
 
-**One store per operating-system account per machine.** If you use this
-agent from two machines, or two accounts, you get two separate memories.
+**To copy or back up your memory, take all its files.** Close every agent
+session, then copy everything that matches `~/.engrava-memory.db*` into a new,
+empty folder, so that files of two different moments cannot mix. After a
+session, recent memories, and sometimes all of them, can still be only in the
+`-wal` file: a copy of `.engrava-memory.db` alone can open as an empty memory.
+
+**The file is not encrypted.** Anything that can read your files can read your
+memory, and with common system defaults that can include other accounts on the
+machine. To limit it to your own account, close every agent session and run
+`chmod 600 ~/.engrava-memory.db*`. The `*` matters: the `-wal` file that SQLite
+leaves beside the store can hold the same text. If you give a project a store of
+its own, restrict that one the same way. Claude is told to leave secrets out,
+but that is an instruction, not a filter. If one was saved anyway, change the
+secret.
+
+**By default, one memory for all your projects.** What Claude saves while you
+work on one project can come up in another. To keep a project apart, such as
+work for a client, give it its own store: write a small `engrava.yaml` with its
+own absolute `database.path`, and set `ENGRAVA_MCP_CONFIG` only for the command
+that starts Claude Code in that project:
+`ENGRAVA_MCP_CONFIG=/absolute/path/to/engrava.yaml claude`. Do not export it in
+your shell profile for this, or every project you start from that shell uses the
+same store.
+
+**By default, one store per operating-system account per machine.** If you use
+this agent from two machines, or two accounts, you get two separate memories.
 They are not synced or merged.
 
-**And one store shared by every session on that account.** Each agent session
+**And one store shared by every session that uses it.** Each agent session
 starts its own server process against the same file, which is what makes your
 memory continuous between sessions. Read this limitation before you rely on it:
 
@@ -115,6 +152,10 @@ configured, so vector search is inert. The knowledge graph is unaffected, and
 structured `FIND` queries still work. That is the only MindQL (Engrava's query
 language) command this server exposes, so treat "query support" as `FIND` and
 nothing else.
+
+A note is found by the words it is written in. A question in other words can
+miss it, and a question in another language usually will: a note saved in Polish
+is rarely found by an English question.
 
 **Semantic search is off, and turning it on later is a migration, not a
 configuration flag.** Everything you store while it is off carries no
@@ -173,16 +214,17 @@ above, just self-inflicted during a migration instead of during ordinary use.
 Neither option is required by the bundle. Both are your choice, made when
 you decide to turn semantic search on.
 
-**Ollama, first, because it costs nothing.** It needs no account and no key.
-It is **not free of setup**, though: it requires a running Ollama server with
-the embedding model already pulled (`ollama pull nomic-embed-text`, run on
-whichever machine is actually running Ollama; it does not have to be this
-one, and the example `base_url` below is only the default for a local
-install; point it at your server's real address if Ollama runs elsewhere).
-If you have not done that, the failure does not show up when you configure
-it. It shows up later, at the moment something tries to embed, which is
-worse than finding out right away. It also needs one extra pulled into the
-CLI's environment, the same way the OpenAI path below does:
+**Ollama, first, because it costs nothing.** It needs no account and no key. It
+is **not free of setup**, though: it requires a running Ollama server with the
+embedding model already pulled (`ollama pull nomic-embed-text`, run on whichever
+machine is actually running Ollama; it does not have to be this one, and the
+example `base_url` below is only the default for a local install; point it at
+your server's real address if Ollama runs elsewhere). If you have not done that,
+nothing fails when you configure it. Later `search_memory` fails, and storing a
+memory ends in an error that names neither the model nor the embedding. The
+memory is stored all the same, without an embedding, so do not store it again:
+pull the model, and both work. It also needs one extra pulled into the CLI's
+environment, the same way the OpenAI path below does:
 `engrava[embeddings-ollama]` rather than bare `engrava`: without it the CLI
 fails with `ImportError: httpx is required for OllamaProvider`.
 
@@ -202,12 +244,14 @@ embeddings:
   auto_embed: true
 ```
 
-**A paid provider, second.** OpenAI is the example here. It needs an API key
-and bills per embedding call. For a personal memory store the amounts are
-small, but it is a real account, unlike Ollama. It also needs one extra pulled
-into the CLI's environment at invocation time: `engrava[embeddings-openai]`
-rather than bare `engrava`: without it the CLI fails with
-`ImportError: httpx is required for OpenAICompatibleProvider`.
+**A paid provider, second.** OpenAI is the example here. It needs an API key and
+bills per embedding call. For a personal memory store the amounts are small, but
+it is a real account, unlike Ollama. OpenAI then receives the text of your
+memories: all of those you already have when you migrate, after that every one
+that is stored or gets a new text, and every query sent to `search_memory`. This
+route also needs one extra pulled into the CLI's environment at invocation time:
+`engrava[embeddings-openai]` rather than bare `engrava`: without it the CLI
+fails with `ImportError: httpx is required for OpenAICompatibleProvider`.
 
 ```yaml
 embeddings:
@@ -323,7 +367,10 @@ environment on top of what it inherits from the process that starts it, an
 start the host) passes straight through and **outranks** the bundle's own
 setting. Point it at the same `engrava.yaml` you just used to migrate, and
 start a new agent session; sessions already running keep whatever
-configuration they started with.
+configuration they started with. Exported in your shell profile, it applies to
+every project you start from that shell. If you keep a project in a store of its
+own (see [Where your memory lives](#where-your-memory-lives)), set the variable
+on that project's command, which takes precedence over the exported one.
 
 ### A provider failure after this does not roll back the write
 
@@ -367,7 +414,8 @@ either way.
 ### What you lose by skipping a step
 
 - **Skip the snapshot:** nothing to restore from if the migration goes wrong,
-  and no way to recover the pre-migration state at all.
+  and no way back to the state before it, unless you copied the memory's files
+  first.
 - **Skip `--db` on any command:** you can migrate a different, most likely empty,
   database while believing you migrated your real one; your actual memory is
   untouched and still uninspected.
@@ -381,9 +429,10 @@ either way.
 ## Supported platforms
 
 This bundle is tested on Linux. It resolves `${HOME}`, which POSIX systems set, so macOS is expected to work the same way, but it has not been tested there.
-On a host that does not set `${HOME}`, the server fails to start with a clear
-error rather than silently opening a store somewhere unexpected. That loud
-failure is the intended behavior, not a bug to work around.
+On a host that does not set `${HOME}`, the server does not start, and no store
+is opened somewhere unexpected. Claude Code does not say so by itself: `/mcp`
+does not show the server as connected, and `claude --debug` names the missing
+variable.
 
 ## License
 
