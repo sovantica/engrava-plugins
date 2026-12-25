@@ -1,0 +1,184 @@
+# The private-name check on a pull request: its title, its body and, for a
+# pull request from this repository, its commit messages, authors, paths and
+# file contents, against a list held in the repository secret
+# PRIVATE_NAMES_LIST. Every text is read as the scanner reads all text: a match
+# of an entry, or the source text of an entry that is not a plain literal
+# written verbatim, so a list entry pasted into a title or body is refused too.
+#
+# This is the second line. Everything it finds is already on the remote when it
+# runs; the first line is the commit-msg guard, the pre-push hook and
+# scripts/open_pull_request.py, all on the maintainer's machine.
+#
+# Two jobs, because the two kinds of pull request have different trust and the
+# first release pull request cannot be checked by a base that has no workflow:
+#
+#   "Scan a pull request from this repository" (event pull_request)
+#       The list is given ONLY to the BASE revision's scanner. The job checks out
+#       the base revision (for its scanner) and, separately, the event's head SHA
+#       (never the mutable ref, and it fails if they differ), and the scanner
+#       reads the head's commits and files as data through git: nothing from the
+#       head is executed. Exemptions come from the base revision's committed file
+#       alone. Only while the base has no scanner at all, which is the first
+#       release pull request alone, does the job run the head's own scanner with
+#       the list, and only then does it read exemptions from the head's committed
+#       exemption file, by the one exception the release process makes: the
+#       first release pull request, whose base is the empty root, reads
+#       exemptions from its own head, which the Owner reviews whole before the
+#       merge. No other pull request reads them from its head. "Only while" is
+#       checked, not assumed: the base must hold no scanner AND be the empty tree
+#       AND the head branch must be release/engrava-v0.1.0; any other pull
+#       request into a base with no scanner FAILS here, before the list is
+#       written anywhere.
+#
+#   "Scan a pull request from a fork" (event pull_request_target)
+#       pull_request has no secrets for a fork, so this runs the BASE
+#       repository's scanner on the title and the body. It never checks out or
+#       runs the fork's code. A fork's pull request never merges (both
+#       pull-request checks refuse a head repository other than the base), and
+#       this job FAILS when the base has no scanner, so a fork's pull request is
+#       not green merely because nothing could be run. Title and body reach the
+#       shell through `env:`.
+#
+# Branch protection: require BOTH jobs by name. A job that does not apply to a
+# pull request is skipped, which a required check counts as passing, so each pull
+# request is held by exactly the job for its kind. A fork's commits are not
+# scanned here, because a fork's pull request cannot merge.
+
+name: Private-name check
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize]
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  same-repository:
+    name: Scan a pull request from this repository
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the base revision (its scanner)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Check out the event's head, as data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm the head checkout is the event's head
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$(git -C head rev-parse HEAD)" != "$HEAD_SHA" ]; then
+            echo "::error::The checkout is not the head the event names."
+            exit 1
+          fi
+
+      - name: Choose the scanner
+        id: scanner
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          empty_tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          if [ -f base/scripts/scan_private_names.py ]; then
+            echo "path=base/scripts/scan_private_names.py" >> "$GITHUB_OUTPUT"
+            echo "exemptions=$BASE_SHA" >> "$GITHUB_OUTPUT"
+            echo "The base revision's scanner runs, and only it is given the list; exemptions come from the base's file."
+          elif [ "$(git -C base rev-parse "${BASE_SHA}^{tree}")" = "$empty_tree" ] && [ "$HEAD_REF" = "release/engrava-v0.1.0" ]; then
+            echo "path=head/scripts/scan_private_names.py" >> "$GITHUB_OUTPUT"
+            echo "exemptions=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+            echo "The base is the empty tree and this is the first release branch: the pull request's own scanner runs, with exemptions from its own committed file."
+          else
+            echo "::error::The base has no scanner, and this is not the first release pull request (an empty base, from release/engrava-v0.1.0). The list is not given to the pull request's own code."
+            exit 1
+          fi
+
+      - name: Write the list
+        env:
+          PRIVATE_NAMES_LIST: ${{ secrets.PRIVATE_NAMES_LIST }}
+        run: |
+          if [ -z "$PRIVATE_NAMES_LIST" ]; then
+            echo "::error::The private-name list is not configured, so the scan cannot run."
+            exit 1
+          fi
+          printf '%s\n' "$PRIVATE_NAMES_LIST" > "$RUNNER_TEMP/private-names.txt"
+
+      - name: Scan the title
+        env:
+          SCANNER: ${{ steps.scanner.outputs.path }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s' "$PR_TITLE" | python3 "$SCANNER" text --list "$RUNNER_TEMP/private-names.txt" --label "the pull request title"
+
+      - name: Scan the body
+        env:
+          SCANNER: ${{ steps.scanner.outputs.path }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: printf '%s' "$PR_BODY" | python3 "$SCANNER" text --list "$RUNNER_TEMP/private-names.txt" --label "the pull request body"
+
+      - name: Scan the commits
+        env:
+          SCANNER: ${{ steps.scanner.outputs.path }}
+          EXEMPTIONS_REV: ${{ steps.scanner.outputs.exemptions }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 "$SCANNER" commits --list "$RUNNER_TEMP/private-names.txt" --repo head \
+            --exemptions-rev "$EXEMPTIONS_REV" --no-info-exemptions -- "${BASE_SHA}..${HEAD_SHA}"
+
+  fork:
+    name: Scan a pull request from a fork
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the base repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look for the base scanner
+        id: scanner
+        run: |
+          if [ -f scripts/scan_private_names.py ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::The base repository has no scanner, so a fork's title and body cannot be scanned. A pull request from a fork does not pass."
+            exit 1
+          fi
+
+      - name: Write the list
+        if: steps.scanner.outputs.present == 'true'
+        env:
+          PRIVATE_NAMES_LIST: ${{ secrets.PRIVATE_NAMES_LIST }}
+        run: |
+          if [ -z "$PRIVATE_NAMES_LIST" ]; then
+            echo "::error::The private-name list is not configured, so the scan cannot run."
+            exit 1
+          fi
+          printf '%s\n' "$PRIVATE_NAMES_LIST" > "$RUNNER_TEMP/private-names.txt"
+
+      - name: Scan the title
+        if: steps.scanner.outputs.present == 'true'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s' "$PR_TITLE" | python3 scripts/scan_private_names.py text --list "$RUNNER_TEMP/private-names.txt" --label "the pull request title"
+
+      - name: Scan the body
+        if: steps.scanner.outputs.present == 'true'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: printf '%s' "$PR_BODY" | python3 scripts/scan_private_names.py text --list "$RUNNER_TEMP/private-names.txt" --label "the pull request body"

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "engrava": {
+      "command": "uvx",
+      "args": ["--from", "engrava-mcp>=0.8,<0.9", "engrava-mcp"],
+      "env": {
+        "ENGRAVA_DB_PATH": "${HOME}/.engrava-memory.db"
+      }
+    }
+  }
+}

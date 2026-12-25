@@ -1,0 +1,48 @@
+# Branch Name Guard -- validates PR source branch names per BRANCHING.md.
+# Rules: <type>/<kebab-description>, <= 50 chars, lowercase ASCII only. A
+# release pull request comes from the staging branch release/engrava-vX.Y.Z,
+# which carries a version and therefore the dots a kebab slug forbids.
+
+name: Branch Name Guard
+
+on:
+  pull_request:
+    types: [opened, reopened, edited, synchronize]
+
+jobs:
+  check:
+    name: Validate branch name
+    # Skip automated dependency PRs: Dependabot uses its own fixed branch
+    # namespace (dependabot/<ecosystem>/<path>-<version>) that cannot be
+    # renamed. This guard enforces the naming convention for human-authored
+    # branches; bot branches are out of its scope.
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate shape
+        env:
+          BRANCH: ${{ github.head_ref }}
+        run: |
+          KEBAB='^(feature|fix|chore|docs|style|refactor|perf|test|build|ci|revert|content)/[a-z0-9-]+$'
+          STAGING='^release/engrava-v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ ! "$BRANCH" =~ $KEBAB && ! "$BRANCH" =~ $STAGING ]]; then
+            echo "Invalid branch name: '$BRANCH'"
+            echo ""
+            echo "Required format:"
+            echo "  - work branches: <type>/<kebab-description>"
+            echo "    (types: feature, fix, chore, docs, style, refactor, perf,"
+            echo "     test, build, ci, revert, content; lowercase, kebab-case)"
+            echo "  - the staging branch of a release: release/engrava-vX.Y.Z"
+            echo ""
+            echo "See BRANCHING.md"
+            exit 1
+          fi
+
+          if [ ${#BRANCH} -gt 50 ]; then
+            echo "Branch name too long (${#BRANCH} chars, max 50): '$BRANCH'"
+            exit 1
+          fi
+
+          echo "Branch shape OK: '$BRANCH' (${#BRANCH} chars)"

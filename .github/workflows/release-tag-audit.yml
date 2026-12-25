@@ -1,0 +1,98 @@
+# The tag audit: DETECTION, not prevention. After each release run, and once a
+# day, every release tag is checked for four things: the manifest at the tag
+# declares the tag's version, the tag's commit is on main's first-parent line,
+# versions rise along that line, and the GitHub Release exists. The rulesets and
+# release.yml are what stop a bad tag; this makes one visible. See
+# scripts/audit_release_tag.py.
+#
+# The same runs scan the head commit of main for private names, as release.yml
+# scans each new head: a squash commit whose message or content was edited at
+# merge time is found here within a day even when no release run follows it. A
+# hit fails the run.
+
+name: Release tag audit
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  schedule:
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Every checkout here fetches the whole history with every tag, so the local
+  # tags decide whether a release tag exists and origin is not asked.
+  PLUGIN_RELEASE_TAGS_COMPLETE: "1"
+
+jobs:
+  audit:
+    name: Audit every release tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/audit_release_tag.py --main-ref refs/remotes/origin/main
+
+  head-scan:
+    name: Scan the head of main
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Scan the head of main for private names
+        env:
+          PRIVATE_NAMES_LIST: ${{ secrets.PRIVATE_NAMES_LIST }}
+        run: |
+          if [ -z "$PRIVATE_NAMES_LIST" ]; then
+            echo "::error::The private-name list is not configured, so the head of main cannot be scanned."
+            exit 1
+          fi
+          head="$(git rev-parse --verify --quiet refs/remotes/origin/main)" || {
+            echo "::error::This checkout holds no refs/remotes/origin/main, so the head of main cannot be found."
+            exit 1
+          }
+          empty_tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+          parent="$(git rev-parse --verify --quiet "${head}^1")" || {
+            echo "::error::The head of main ($head) has no parent, so there is no base revision to take the scanner from."
+            exit 1
+          }
+          scanner="$RUNNER_TEMP/base-scanner/scan_private_names.py"
+          mkdir -p "$RUNNER_TEMP/base-scanner"
+          if git cat-file -e "${parent}:scripts/scan_private_names.py" 2>/dev/null; then
+            git show "${parent}:scripts/scan_private_names.py" > "$scanner"
+            exemptions="$parent"
+            echo "The parent's scanner runs, with exemptions from the parent's file."
+          elif [ "$(git rev-parse "${parent}^{tree}")" = "$empty_tree" ]; then
+            git show "${head}:scripts/scan_private_names.py" > "$scanner"
+            exemptions="$head"
+            echo "The parent is the empty root (the first release): this commit's own scanner runs, with exemptions from its own file."
+          else
+            echo "::error::The parent of the head of main ($head) holds no scanner and is not the empty root, so the scan cannot run."
+            exit 1
+          fi
+          list="$RUNNER_TEMP/private-names.txt"
+          printf '%s\n' "$PRIVATE_NAMES_LIST" > "$list"
+          status=0
+          python3 "$scanner" commits --list "$list" --repo . --exemptions-rev "$exemptions" --no-info-exemptions \
+            -- -n 1 "$head" || status=$?
+          rm -f "$list"
+          exit "$status"

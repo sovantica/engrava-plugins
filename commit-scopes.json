@@ -1,0 +1,19 @@
+{
+  "canonical": [
+    "plugin",
+    "marketplace",
+    "mcp",
+    "skill",
+    "hooks",
+    "scripts",
+    "ci",
+    "build",
+    "deps",
+    "docs",
+    "readme",
+    "changelog",
+    "repo",
+    "release"
+  ],
+  "deprecated": []
+}

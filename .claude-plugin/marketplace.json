@@ -1,0 +1,15 @@
+{
+  "name": "sovantica",
+  "description": "Sovantica's marketplace of installable bundles for AI agent hosts.",
+  "owner": {
+    "name": "Sovantica",
+    "url": "https://github.com/sovantica"
+  },
+  "plugins": [
+    {
+      "name": "engrava",
+      "source": "./plugins/engrava",
+      "description": "Persistent, searchable memory for your AI agent, backed by Engrava."
+    }
+  ]
+}

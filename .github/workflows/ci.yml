@@ -1,0 +1,49 @@
+name: CI
+
+# The static checks and the test suites for this repository. It ships
+# configuration and documentation rather than a program, so the `hygiene` job
+# is the static surface (scripts/check_repo_hygiene.py,
+# scripts/check_marketplace_no_version.py and
+# scripts/check_readme_range_consistency.py, plain Python with no third-party
+# dependency, the same scripts `make check` runs locally) and the `tests` job
+# runs the fixture-based suites of every script and workflow definition. The
+# host validator (`claude plugin validate --strict`) is not run here: the
+# release pull-request checks run it from a pinned Claude Code version.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Repo hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check tracked JSON parses and the seam paragraph is intact
+        run: python scripts/check_repo_hygiene.py
+      - name: Check the marketplace manifest declares no version
+        run: python scripts/check_marketplace_no_version.py
+      - name: Run the README-range guard's own test suite
+        run: python scripts/tests/test_readme_range_consistency.py
+      - name: Check the README carries no restatement that contradicts .mcp.json
+        run: python scripts/check_readme_range_consistency.py verify plugins/engrava
+
+  tests:
+    name: Test suites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run every test suite
+        run: make test

@@ -1,0 +1,9 @@
+# Lines the private-name content scan skips, by path and by the SHA-256 of the exact line.
+# Format: <64 hex digits>  <path relative to the repository root>
+# The digest is of the line's text as it stands in the file, UTF-8, without its trailing
+# newline: printf '%s' "$line" | sha256sum. The file names no term.
+# An entry is added only for a line that is already public in the portfolio's public
+# repositories through a shared template, and only in a reviewed change. It applies to its
+# own path and nothing else. Commit messages, authors, committers and pull-request text are
+# never exempted. See scripts/scan_private_names.py.
+3a7a1ebcf0ca6325823a26acc4822d8bf9e7e45048b3a5c1ddcfe82425793864  .gitignore

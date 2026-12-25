@@ -1,0 +1,13 @@
+{
+  "name": "engrava",
+  "displayName": "Engrava",
+  "version": "0.1.0",
+  "description": "Persistent, searchable memory for your AI agent, backed by Engrava.",
+  "author": {
+    "name": "Sovantica",
+    "url": "https://github.com/sovantica"
+  },
+  "homepage": "https://github.com/sovantica/engrava-plugins",
+  "repository": "https://github.com/sovantica/engrava-plugins",
+  "license": "MIT"
+}

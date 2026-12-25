@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# .githooks/pre-push -- the refusals made before anything leaves the machine.
+#
+# 1. A release tag (`<name>--vX.Y.Z`) is never pushed from a clone. A release
+#    tag is an install coordinate, and the release workflow is the only thing
+#    that creates one, on the commit of a merged release pull request. Every
+#    push that carries one, creating, moving or deleting it, is refused.
+#
+# 2. A push whose refs or commits carry a private name is refused. Every commit
+#    that reaches the remote stays readable there for good, even after its
+#    branch is deleted, because a pull request keeps its commits. So every
+#    record of the push is scanned: the destination ref name, the message and
+#    tagger of an annotated tag, and every commit: its message, its author and
+#    committer, every path it adds or changes and the full content of every file
+#    it adds or changes, against a list held outside this repository. A ref that
+#    points at a blob or a tree is refused. The list's path is a local git setting that no tracked file
+#    sets:
+#
+#        git config privatenames.file /path/to/the/list
+#
+#    Each clone records whether it is a maintainer's, in the git setting
+#    `privatenames.maintainer` (a git boolean), in its OWN configuration: a
+#    value from the global or system file is not this clone's record. A clone
+#    that has recorded nothing refuses every push and says how to record it. A
+#    maintainer's clone (true) with no list set refuses the push; a
+#    contributor's clone (false) skips the content scan and says so. A list
+#    that is set but unreadable, empty, invalid or not UTF-8 refuses the push: a
+#    scan that cannot run must not read as a scan that passed. The scan also
+#    refuses a commit message that would make GitHub skip workflows.
+#
+# 3. A push of a branch is checked as the pull request it is for. A staging
+#    branch (`release/engrava-vX.Y.Z`) runs the release-version guard on the
+#    pushed commit, which also requires this clone's main and release tags to
+#    be origin's, and the version the destination branch names to be the one
+#    the pushed commit declares. Any other branch is a push for the no-release lane, since
+#    work branches otherwise stay local, so it runs the no-release check on the
+#    pushed commit, with the lane state read from the repository variable
+#    through gh, as `make check NO_RELEASE_LANE=1` does. A contributor's clone
+#    (privatenames.maintainer false) skips the no-release check, as it skips
+#    the content scan: its pushes go to its own fork, and its work reaches main
+#    only through a maintainer's local squash, which runs every check. A
+#    branch deletion pushes nothing and is not checked.
+#
+# 4. A push to any remote but `origin`, or to a URL other than origin's fetch
+#    URL (as `git ls-remote --get-url origin` gives it), is refused: every
+#    local check reads origin's main, release tags and lane variable through
+#    that URL. A `pushurl` that differs from it refuses every push.
+#
+# `make install` copies this hook, with the scripts it runs, into the clone's
+# git directory (`<git-common-dir>/engrava-hooks.d/<commit>.<random>`) and points core.hooksPath
+# there, so no checkout can replace or remove them. The scanner and the guards
+# run from that copy, in `scripts` beside this file; a copy that lacks one
+# refuses the push. The no-release check alone runs from the pushed tree's own
+# copy, in a temporary worktree of the pushed commit.
+set -euo pipefail
+
+# Every git call below, and of the scripts it runs, reads the real objects; no
+# compiled copy of a script is left beside the installed scripts.
+export GIT_NO_REPLACE_OBJECTS=1
+export PYTHONDONTWRITEBYTECODE=1
+
+HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPTS="$HOOK_DIR/scripts"
+for needed in scan_private_names.py plugin_release_lib.py check_release_version.py; do
+  if [ ! -f "$SCRIPTS/$needed" ]; then
+    echo "pre-push: REFUSED -- $SCRIPTS/$needed is missing, so this push cannot be checked. Run 'make install' from the primary checkout, which installs the hooks with the scripts they run." >&2
+    exit 1
+  fi
+done
+REMOTE_NAME="${1:-origin}"
+PUSH_URL="${2:-}"
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+status=0
+
+# Every local check reads `origin` through its fetch URL: its main, its release
+# tags, its lane variable. A push anywhere else would be judged against another
+# repository's state, so only a push to `origin`, by name and to exactly the URL
+# `git ls-remote origin` reads, leaves this clone. A `pushurl` naming another URL
+# refuses every push until it is removed.
+if [ "$REMOTE_NAME" != "origin" ]; then
+  echo "pre-push: REFUSED -- this push goes to a remote other than origin. Every local check reads origin, so only a push to origin is judged; push there, or rename the remote you mean to origin." >&2
+  exit 1
+fi
+if ! ORIGIN_URL="$(git ls-remote --get-url origin 2>/dev/null)" || [ -z "$ORIGIN_URL" ]; then
+  echo "pre-push: REFUSED -- the URL of origin cannot be read, so whether this push goes where the checks read cannot be told." >&2
+  exit 1
+fi
+if [ "$PUSH_URL" != "$ORIGIN_URL" ]; then
+  echo "pre-push: REFUSED -- this push goes to a URL other than the one every local check reads (origin's fetch URL, as git ls-remote --get-url origin gives it). If origin has a pushurl that differs, remove it (git config --unset remote.origin.pushurl)." >&2
+  exit 1
+fi
+
+# Both settings are read through the scanner, which tells an unset setting from
+# one git cannot read. `privatenames.maintainer` is a git boolean: every spelling
+# git accepts as true (true, yes, on, 1, in any case) marks a maintainer's clone,
+# and a value git refuses as a boolean refuses the push.
+if ! LIST="$(python3 "$SCRIPTS/scan_private_names.py" list-path)"; then
+  echo "pre-push: REFUSED -- privatenames.file cannot be read from the git configuration, so the push cannot be scanned." >&2
+  exit 1
+fi
+if ! MAINTAINER="$(python3 "$SCRIPTS/scan_private_names.py" maintainer)"; then
+  echo "pre-push: REFUSED -- privatenames.maintainer is set to a value git does not accept as a boolean. Set it to true or false." >&2
+  exit 1
+fi
+if [ "$MAINTAINER" != "true" ] && [ "$MAINTAINER" != "false" ]; then
+  echo "pre-push: REFUSED -- this clone has not recorded whether it is a maintainer's, so no push leaves it. A value" >&2
+  echo "  in your global or system git configuration does not count; record it once, in this clone (no --global):" >&2
+  echo "    git config privatenames.maintainer true     # a maintainer's clone; also set privatenames.file to the list" >&2
+  echo "    git config privatenames.maintainer false    # a contributor's clone; the content scan is skipped" >&2
+  exit 1
+fi
+
+RELEASE_BRANCH_RE='^release/engrava-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+MAIN_REF="refs/remotes/origin/main"
+
+# The checks of a branch push, run on the pushed commit. A staging branch: the
+# release-version guard (which also requires main and the release tags to be
+# origin's). Any other branch: the no-release check, in a temporary worktree of
+# the pushed commit, with the lane read through gh; a contributor's clone skips it.
+check_branch() {
+  local branch="$1" sha="$2"
+  if [[ "$branch" =~ $RELEASE_BRANCH_RE ]]; then
+    echo "pre-push: a staging branch: the release-version guard runs on the pushed commit" >&2
+    python3 "$SCRIPTS/check_release_version.py" verify plugins/engrava --head-ref "$sha" --main-ref "$MAIN_REF" \
+      --branch-version "${branch#release/engrava-v}"
+    return
+  fi
+  if [ "$MAINTAINER" = "false" ]; then
+    echo "pre-push: a contributor's clone (privatenames.maintainer is false): the no-release check is skipped; its work reaches main only through a maintainer's local squash, which runs every check" >&2
+    return 0
+  fi
+  echo "pre-push: a branch for the no-release lane: the no-release check runs on the pushed commit" >&2
+  local scratch rc=0
+  scratch="$(mktemp -d)"
+  if ! git worktree add -q --detach "$scratch/tree" "$sha" >/dev/null 2>&1; then
+    echo "pre-push: REFUSED -- a worktree of $sha could not be made, so the no-release check cannot run." >&2
+    rm -rf "$scratch"
+    return 1
+  fi
+  # The pushed tree's own copy of the check, so every check it runs (the
+  # hygiene check reads the tree its script sits in) inspects the pushed tree.
+  if [ -f "$scratch/tree/scripts/check_no_release_pull_request.py" ]; then
+    python3 "$scratch/tree/scripts/check_no_release_pull_request.py" --repo-root "$scratch/tree" --main-ref "$MAIN_REF" \
+      --head-branch "$branch" --lane-state from-gh || rc=$?
+  else
+    echo "pre-push: REFUSED -- the pushed commit holds no scripts/check_no_release_pull_request.py, so the no-release check cannot run on it." >&2
+    rc=1
+  fi
+  if ! git worktree remove --force "$scratch/tree" >/dev/null 2>&1; then
+    echo "pre-push: REFUSED -- the temporary worktree of the no-release check could not be removed (git worktree remove failed); run git worktree prune and push again." >&2
+    rc=1
+  fi
+  rm -rf "$scratch"
+  return "$rc"
+}
+
+# Prints `release` or `ordinary`. Anything else, or a helper that fails to run at
+# all, is not an answer: the caller refuses the push. Nothing fails open.
+tag_kind() {
+  python3 - "$SCRIPTS" "$1" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+from plugin_release_lib import classify_release_tag
+print("release" if classify_release_tag(sys.argv[2]) else "ordinary")
+PYEOF
+}
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${local_ref:-}" ] && continue
+
+  case "$remote_ref" in
+    refs/tags/*)
+      tag_name="${remote_ref#refs/tags/}"
+      if ! kind="$(tag_kind "$tag_name")"; then
+        echo "pre-push: REFUSED -- the helper that classifies tags could not run, so '$tag_name' cannot be judged." >&2
+        status=1
+        continue
+      fi
+      case "$kind" in
+        release)
+          echo "pre-push: REFUSED -- '$tag_name' is a release tag. Release tags are created by the release workflow on a merged release pull request, never pushed from a clone." >&2
+          status=1
+          continue
+          ;;
+        ordinary) : ;;
+        *)
+          echo "pre-push: REFUSED -- the tag classifier gave an answer that is neither release nor ordinary, so '$tag_name' cannot be judged." >&2
+          status=1
+          continue
+          ;;
+      esac
+      ;;
+  esac
+
+  scanned=1
+  if [ -z "$LIST" ]; then
+    if [ "$MAINTAINER" = "true" ]; then
+      echo "pre-push: REFUSED -- this clone is marked a maintainer clone (privatenames.maintainer) but privatenames.file is not set, so the push cannot be scanned." >&2
+      status=1
+    fi
+  # One call per record: the destination ref name, every tag object on the way
+  # to the commit (its message and tagger), a refusal when the ref ends at
+  # anything but a commit, and the commits. A new ref is scanned over every
+  # commit reachable from the pushed object, never minus remote-tracking refs.
+  elif ! python3 "$SCRIPTS/scan_private_names.py" push-ref --list "$LIST" --remote "$REMOTE_NAME" \
+      --remote-ref "$remote_ref" --local-sha "$local_sha" --remote-sha "$remote_sha"; then
+    echo "pre-push: REFUSED -- a ref of this push carries a private name or a workflow-skip instruction, points at something that is not a commit, or the private-name list could not be used." >&2
+    status=1
+    scanned=0
+  fi
+
+  # A record the scan refused is not checked further: the checks print the
+  # branch's name, which the scan just found a private name in.
+  case "$remote_ref" in
+    refs/heads/*)
+      if [ "$scanned" = 1 ] && [ "$local_sha" != "$ZERO_SHA" ] && ! check_branch "${remote_ref#refs/heads/}" "$local_sha"; then
+        echo "pre-push: REFUSED -- the checks of a pushed branch did not pass." >&2
+        status=1
+      fi
+      ;;
+  esac
+done
+
+if [ -z "$LIST" ] && [ "$MAINTAINER" != "true" ]; then
+  echo "pre-push: this is a contributor's clone (privatenames.maintainer is false) and privatenames.file is not set, so the private-name scan was skipped. Its work reaches main only through a maintainer's local squash, which scans it." >&2
+fi
+
+exit "$status"
