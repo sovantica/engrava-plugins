@@ -5,7 +5,7 @@
 	marketplace-version-guard plugin-validate hygiene readme-range-check \
 	release-version-guard bump-state-guard readme-range-consistency pre-push-hook release-tag-audit \
 	classifier release-prepare-test release-check-test no-release-check-test release-tag-test \
-	pr-text-test workflows-test commit-msg-chain hooks-active-test release-missing-test hygiene-test bootstrap-scan-test
+	pr-text-test workflows-test commit-msg-chain hooks-active-test release-missing-test hygiene-test bootstrap-scan-test session-start-hook-test
 
 BLUE  := \033[0;34m
 GREEN := \033[0;32m
@@ -173,6 +173,12 @@ bootstrap-scan-test:
 release-tag-audit:
 	@python3 scripts/tests/test_audit_release_tag.py
 
+# The bundle's SessionStart hook, as shipped (not a fixture): the real hooks.json
+# and note must pass, run from a copy of the bundle in a directory with a space in
+# its name, and each broken copy must fail for its own reason.
+session-start-hook-test:
+	@python3 scripts/tests/test_session_start_hook.py
+
 # .githooks/pre-push against a REAL disposable working repo + bare remote and
 # real `git push` attempts: refused for a release tag, refused for a private
 # name in a message, an author, a committer or added content.
@@ -192,7 +198,7 @@ workflows-test:
 	@python3 scripts/tests/test_workflow_definitions.py
 
 test: release-version-guard bump-state-guard readme-range-consistency classifier \
-	release-prepare-test release-check-test no-release-check-test release-tag-test release-missing-test hygiene-test bootstrap-scan-test release-tag-audit \
+	release-prepare-test release-check-test no-release-check-test release-tag-test release-missing-test hygiene-test bootstrap-scan-test release-tag-audit session-start-hook-test \
 	pre-push-hook commit-msg-chain hooks-active-test pr-text-test workflows-test
 	@echo "$(GREEN)>> test PASSED$(RESET)"
 
