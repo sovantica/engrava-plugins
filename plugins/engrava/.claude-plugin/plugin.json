@@ -1,7 +1,7 @@
 {
   "name": "engrava",
   "displayName": "Engrava",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Persistent, searchable memory for your AI agent, backed by Engrava.",
   "author": {
     "name": "Sovantica",
