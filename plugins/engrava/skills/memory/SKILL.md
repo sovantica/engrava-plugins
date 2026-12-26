@@ -13,8 +13,10 @@ actively, not just when asked to.
 Call `store_thought` whenever something worth remembering comes up in the
 conversation: a decision, a stated preference, a fact about the user or their
 project, a correction to something you got wrong, or a conclusion reached after
-work. Write it as soon as it is clear, in your own words. Do not wait until the
-end of the session, and do not ask permission first. Leave `thought_type` out:
+work. Write it as soon as it is clear, in your own words. Look at the whole
+message first: a fact said beside a task is easy to miss, so save it before you
+start the task. Do not wait until the end of the session, and do not ask
+permission first. Leave `thought_type` out:
 a memory stored as a `REFLECTION` is not returned by a search.
 
 **Leave secrets out.** Do not store passwords, API keys, tokens, private keys or
@@ -46,13 +48,13 @@ Otherwise call `invalidate_thought` with its id and, as `valid_until`, the time
 the fact changed. If you do not know that time, use the current time and say in
 the new memory that the exact time is not known. Closing keeps the old text and
 is not the kind of edit ruled out above, so it is also right for a memory from
-another session. A memory that was wrong from the start is not closed: it was
-never true, and the correction says so.
+another session. Close a memory that was wrong from the start too, and say in
+the correction that it was never true.
 
 When the user asks you to change, edit or update a memory, do the same: store a
-new one, and close the old one if the fact has changed. They are asking for the
-right fact to be remembered, not for an old record to be rewritten. Do not call
-`update_thought` or `delete_thought` for it.
+new one, and close the old one. They are asking for the right fact to be
+remembered, not for an old record to be rewritten. Do not call `update_thought`
+or `delete_thought` for it.
 
 **Leave deduplication off.** `store_thought` accepts a deduplication option and
 it is off by default; a plain add is the normal path. With the option on, storing

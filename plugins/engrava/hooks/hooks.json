@@ -1,0 +1,15 @@
+{
+  "description": "Tells Claude at session start to use engrava as its memory and to save first.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cat \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.md\""
+          }
+        ]
+      }
+    ]
+  }
+}

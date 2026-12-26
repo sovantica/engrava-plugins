@@ -1,39 +1,8 @@
-# Engrava
+# Engrava for Claude Code
 
-Persistent, searchable memory for your AI agent, backed by
-[Engrava](https://github.com/sovantica/engrava), a memory database for AI
-agents.
-
-## What it does
-
-The bundle adds the engrava memory server and a memory skill to Claude Code. The
-skill tells Claude to save decisions, stated preferences, facts about you or
-your project, and corrections to engrava as they come up, without asking each
-time, and to search it before it assumes it does not know something. It also
-tells Claude to leave out passwords, keys and other secrets. Everything it
-stores goes into one SQLite database on your machine (see
-[Where your memory lives](#where-your-memory-lives)). To stop it, uninstall or
-disable the plugin; the database stays until you delete it.
-
-### Turn off Claude Code's own auto memory
-
-Claude Code has a built-in auto memory that is on by default. It writes notes to
-files under `~/.claude/projects/<project>/memory/`, separately for each project,
-while engrava by default keeps one memory for all your projects on this machine.
-When both are on, Claude may save to those files instead of engrava, or to both.
-From version 0.8.2 on, the `engrava-mcp` server asks Claude to prefer engrava,
-but that is a request, not a block. So turn the built-in one off, in any one of
-these ways:
-
-- for all your projects: open `/memory` in a session and use the auto memory
-  toggle, which saves `autoMemoryEnabled` to `~/.claude/settings.json`;
-- for one project: put `{ "autoMemoryEnabled": false }` in the project's
-  `.claude/settings.json`;
-- for the sessions you start that way: start Claude Code with
-  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the environment.
-
-To check that engrava is in use, ask Claude to remember something and look for a
-`store_thought` call in the tool output.
+Memory for Claude Code that carries over between sessions, kept in one file on
+your machine. Built on [Engrava](https://github.com/sovantica/engrava), the
+memory database for AI agents.
 
 ## Requirements
 
@@ -44,6 +13,11 @@ This plugin needs Claude Code 2.1.275 or later.
 
 ## Install
 
+If you already added the `engrava-mcp` server to Claude Code yourself, read
+[If you already use engrava-mcp](https://github.com/sovantica/engrava-plugins/blob/main/README.md#if-you-already-use-engrava-mcp)
+first: you would get two servers and two memory files, and the plugin can
+upgrade an older file, which cannot be undone.
+
 You need Claude Code 2.1.275 or later. In Claude Code, add the marketplace and
 install the plugin:
 
@@ -52,9 +26,8 @@ install the plugin:
 /plugin install engrava@sovantica
 ```
 
-Then
-[turn off Claude Code's own auto memory](#turn-off-claude-codes-own-auto-memory),
-otherwise Claude may not save to engrava.
+Then start a new session. The plugin points Claude to engrava from then on; see
+[Claude Code's own auto memory](#turn-off-claude-codes-own-auto-memory).
 
 ## Before your first session
 
@@ -76,6 +49,48 @@ connected, start another later.
 If engrava does not seem to be used, open `/mcp` and look whether the server is
 connected. Claude Code may give no other sign when the server could not start,
 for example because `uv` is not installed.
+
+## What it does
+
+The plugin adds the engrava memory server, a memory skill and a short note at the
+start of each session. Together they ask Claude to save decisions, preferences,
+corrections and facts about you or your project as they come up, without asking
+you each time, and to search the memory before it assumes that it does not know
+something. Claude is also told to leave out passwords, keys and other secrets.
+
+Everything goes into one SQLite database on your machine (see
+[Where your memory lives](#where-your-memory-lives)). To stop it, disable or
+uninstall the plugin; the database stays until you delete it.
+
+### Turn off Claude Code's own auto memory
+
+Claude Code has a built-in auto memory that is on by default. It writes notes to
+files under `~/.claude/projects/<project>/memory/`, separately for each project,
+while engrava by default keeps one memory for all your projects on this machine.
+
+You can leave it on. When a session starts, the plugin gives Claude a short note,
+[hooks/session-start.md](hooks/session-start.md), about 160 words: use engrava
+instead, and save what matters before starting a task. Claude Code runs it with
+`cat`; it reads nothing of yours. The note guides Claude, it does not block
+anything. Claude can still miss something, or save to those files, and it still
+reads the notes that are already in them. The note goes away when you disable or
+uninstall the plugin.
+
+A session that was open when you installed or updated the plugin does not have
+the note, so start a new one.
+
+To be sure that Claude does not use the built-in memory, turn it off, in any one
+of these ways:
+
+- for all your projects: open `/memory` in a session and use the auto memory
+  toggle, which saves `autoMemoryEnabled` to `~/.claude/settings.json`;
+- for one project: put `{ "autoMemoryEnabled": false }` in the project's
+  `.claude/settings.json`;
+- for the sessions you start that way: start Claude Code with
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the environment.
+
+To check that engrava is in use, ask Claude to remember something and look for a
+successful `store_thought` call in the tool output.
 
 ## Where your memory lives
 

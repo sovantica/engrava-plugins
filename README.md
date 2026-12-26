@@ -40,16 +40,16 @@ your `PATH`. In Claude Code, add the marketplace and install the plugin:
 Claude Code then asks where to install it. Enter takes your user account, so the
 plugin works in all your projects.
 
-Then do two things once:
+Then, once, [fetch the server](plugins/engrava/README.md#before-your-first-session)
+in a terminal, so that the first session does not have to wait for the download:
 
-1. [Turn off Claude Code's own auto memory](plugins/engrava/README.md#turn-off-claude-codes-own-auto-memory),
-   or Claude may save there instead.
-2. In a terminal, [fetch the server](plugins/engrava/README.md#before-your-first-session),
-   so that the first session does not have to wait for the download:
+```
+uvx --from "engrava-mcp>=0.8,<0.9" engrava-mcp --version
+```
 
-   ```
-   uvx --from "engrava-mcp>=0.8,<0.9" engrava-mcp --version
-   ```
+Claude Code's own auto memory can stay on: the plugin asks Claude to use engrava
+instead. To be sure that Claude does not save there,
+[turn it off](plugins/engrava/README.md#turn-off-claude-codes-own-auto-memory).
 
 ## Try it
 
@@ -75,9 +75,9 @@ connected.
 
 ## Good to know
 
-- **How much Claude saves by itself depends on the model.** When we tried it, a
-  small model (Haiku) often did not save a fact mentioned in passing, and Sonnet
-  did. "Remember that ..." worked much better on Haiku too.
+- **Claude can miss something.** The plugin asks it to save what matters without
+  being told, and small models miss more. "Remember that ..." makes it more
+  likely, and a successful `store_thought` call shows that it was saved.
 - **Search is by words.** A question in other words can miss a note, and a
   question in another language usually will.
 - **The file is not encrypted.** Claude is told to leave passwords and keys out,
