@@ -1,0 +1,6 @@
+# .github/ISSUE_TEMPLATE/config.yml
+blank_issues_enabled: false
+contact_links:
+  - name: Discussion / question
+    url: https://github.com/sovantica/engrava-plugins/discussions
+    about: For open-ended questions and design discussions. Focused questions, bugs and feature requests go in the templates above.
