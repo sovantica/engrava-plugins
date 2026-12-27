@@ -11,6 +11,12 @@ For everyone who is tired of re-explaining their project in every session. The
 Engrava plugin gives Claude a memory it can search later, and asks it to save
 your preferences, decisions and corrections as they come up.
 
+![Terminal recording: in Claude Code the user types "Remember that our releases go out on Thursdays." and Claude saves it to engrava. In a new session, asked what it remembers about our releases, Claude answers Thursdays.](docs/assets/engrava-plugin-demo.svg)
+
+One real run on Claude Code 2.1.355, two separate sessions. Waiting time is
+shortened, the subscription name is covered and the exit message is cut. Claude
+can miss one.
+
 - **Two commands to install.** No account and no API key for the memory.
 - **Saving is part of the work.** The plugin tells Claude to save what matters
   without you asking each time. It does not catch everything, so say "remember"
@@ -59,8 +65,9 @@ instead. To be sure that Claude does not save there,
    Remember that our releases go out on Thursdays.
    ```
 
-   Look for a successful `store_thought` call in the tool output. An answer that
-   only says "got it" has saved nothing. If Claude offers to save it, say yes.
+   Look for a line like "Called plugin:engrava:engrava 2 times" above the answer.
+   Press ctrl+o to unfold it: a successful `store_thought` call means that it was
+   saved. "Got it" alone does not mean that. If Claude offers to save it, say yes.
 
 2. Start another session and ask:
 
@@ -68,7 +75,7 @@ instead. To be sure that Claude does not save there,
    What do you remember about our releases?
    ```
 
-   Look for a `search_memory` call.
+   Look for the same kind of line; unfolded, it shows a `search_memory` call.
 
 If engrava does not seem to be used, open `/mcp` and check that the server is
 connected.
